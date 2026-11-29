@@ -358,13 +358,14 @@ class V2Server:
     """Fake v2 EDA server: health, evaluate (202), status (202 `polls` times, then the result). EDA server 1.0.2+
     (jobs=True): GET /v2/jobs lists `unfinished` and POST /v2/cancel/<id> is recorded; older ones answer 404."""
     def __init__(self, result, polls=1, health=None, evaluate_status=202, running=(), jobs=True, phase="running",
-                 unfinished=()):
+                 unfinished=(), started_at=None):
         self.result, self.polls, self.forms = result, polls, []
         self.health = health or {"ready": True, "active_evaluator": V2_SHA}
         self.evaluate_status = evaluate_status
         self.known = set(running)                           # request IDs it holds (e.g. started before an update)
         self.jobs, self.phase, self.unfinished = jobs, phase, [dict(j) for j in unfinished]
         self.cancelled, self.headers = [], []
+        self.started_at = started_at                        # the 202 body's started_at (a Quest 3 run says "queued")
 
     def __call__(self, kw):
         url = kw.get("url", "")
@@ -393,7 +394,8 @@ class V2Server:
             return FakeResponse(status=404, json_data={"error": {"code": "NOT_FOUND"}})
         if self.polls > 0:
             self.polls -= 1
-            return FakeResponse(status=202, json_data={"phase": self.phase}, headers={"X-CF-Phase": self.phase})
+            return FakeResponse(status=202, json_data={"phase": self.phase, "started_at": self.started_at},
+                                headers={"X-CF-Phase": self.phase})
         # the loader names the evaluator it ran
         return FakeResponse(json_data=self.result, headers={"X-CF-Evaluator-Sha256": V2_SHA})
 
@@ -551,6 +553,31 @@ async def test_a_design_that_never_got_the_machine_is_not_blamed(v2_client):
     assert "FAILED" in ev["evaluation_notes"].upper()                   # the server: a validator fault, requeued
     await asyncio.gather(*client._bg_cancels)
     assert server.cancelled == [server.forms[0]["request_id"]]
+
+
+async def test_a_quest3_run_reported_as_queued_but_started_is_the_designs_timeout(v2_client):
+    """Quest 3 end-to-end test (29 Nov 2026): the loader keeps X-CF-Phase "queued" while the quest engine runs, but
+    the status body has started_at. A design that ran its whole time is the design's timeout, not VALIDATOR_EDA_BUSY
+    (which would requeue it on every validator)."""
+    server = V2Server(_v2_result(), polls=10 ** 6, phase="queued", started_at="2026-11-29T08:51:50Z")
+    client = v2_client(server)
+    client.chain_commits["s1"] = _commit(b"PK")
+    ev = (await client.evaluate_submissions_with_eda_server("c1", {"s1": b"PK"}, deadline=_short(client, 0.4),
+                                                            batch_id="split-abc"))["s1"]
+    details = json.loads(ev["evaluation_details"])
+    assert ev["timeout_occurred"] is True and details["code"] == "VALIDATOR_EDA_NO_RESULT"
+
+
+async def test_the_evaluator_timed_it_out_itself(v2_client):
+    """EDA server 1.0.7 passes the deadline to the evaluator, which answers EVALUATION_TIMEOUT at it: a timeout."""
+    timed_out = _v2_result("ERROR", None, problems=[{"code": "EVALUATION_TIMEOUT", "fault": "system"}])
+    assert APIClient._was_cancelled(timed_out)
+    server = V2Server(timed_out, polls=40, phase="running")
+    client = v2_client(server)
+    client.chain_commits["s1"] = _commit(b"PK")
+    ev = (await client.evaluate_submissions_with_eda_server("c1", {"s1": b"PK"}, deadline=_short(client, 0.3),
+                                                            batch_id="split-abc"))["s1"]
+    assert ev["timeout_occurred"] is True
 
 
 async def test_a_design_started_late_is_not_blamed(v2_client):
@@ -718,3 +745,14 @@ def test_the_validator_keeps_at_least_five_minutes(client_factory, monkeypatch):
     for env, expected in (("30", 300), ("", 300), ("600", 600)):
         monkeypatch.setenv("EDA_DEADLINE_BUFFER_SECONDS", env)
         assert client_factory(lambda kw: FakeResponse()).eda_deadline_buffer == expected
+
+
+def test_out_of_the_quests_scope_is_a_final_no_score():
+    """Quest 3: the quest engine answers PASSED without S for an out-of-scope design ("not a fault; no score")."""
+    result = {"schema": "cf-response/1", "status": "PASSED", "problems": [],
+              "summary": "Out of the quest's scope (INSTANCE_SCOPE_EXCEEDED): not a fault; no score.",
+              "public_report": {"schema": "cf-public-report/1", "verdict": {"state": "SCORED", "score_S": None},
+                                "score": {"S": {"value": None, "label": "UNRESOLVED"}}}}
+    ev = APIClient._transform_v2(APIClient.__new__(APIClient), result, "s1")
+    assert ev["overall_score"] == 0.0 and ev["eval_status"] == "PASSED" and not ev["timeout_occurred"]
+    assert "FAILED" not in ev["evaluation_notes"].upper()          # the server never treats it as a failed run

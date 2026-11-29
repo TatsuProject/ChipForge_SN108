@@ -1154,8 +1154,7 @@ class APIClient:
                                             "kill switch; the design went back to the queue.")
                 async with self.session.get(f"{self.eda_server_url}/v2/status/{rid}",
                                             timeout=aiohttp.ClientTimeout(total=60)) as response:
-                    if response.status == 202 and ran_wall is None and \
-                            (response.headers.get('X-CF-Phase') or '').lower() == 'running':
+                    if response.status == 202 and ran_wall is None and await self._v2_running(response):
                         ran_wall = time.time()
                     if response.status == 200:
                         result = await json_capped(response)
@@ -1189,8 +1188,24 @@ class APIClient:
 
     @staticmethod
     def _was_cancelled(result) -> bool:
-        return isinstance(result, dict) and any(isinstance(p, dict) and p.get('code') == 'EVALUATION_CANCELLED'
+        """The EDA server stopped it at its deadline: the watchdog's cancel, or (EDA server 1.0.7+, which passes the
+        deadline on) the evaluator's own EVALUATION_TIMEOUT."""
+        return isinstance(result, dict) and any(isinstance(p, dict) and p.get('code') in ('EVALUATION_CANCELLED',
+                                                                                          'EVALUATION_TIMEOUT')
                                                 for p in (result.get('problems') or []))
+
+    @staticmethod
+    async def _v2_running(response) -> bool:
+        """A 202 status of an evaluation the evaluator has started. X-CF-Phase says so for Quest 2; a Quest 3 (quest
+        engine) evaluation stays "queued" there while it runs (loader 2.0.6 with evaluator v2.1), but its body
+        carries started_at, which a request still waiting for the machine does not have."""
+        if (response.headers.get('X-CF-Phase') or '').lower() == 'running':
+            return True
+        try:
+            body = await json_capped(response)
+        except Exception:
+            return False
+        return isinstance(body, dict) and bool(body.get('started_at') or body.get('started_unix'))
 
     async def _v2_gave_up(self, submission_id: str, rid: str, budget: float, sent_wall: float,
                           ran_wall: Optional[float], cancel: bool = True) -> Dict:
@@ -1260,6 +1275,15 @@ class APIClient:
                     'power_score': 0.0, 'passed_testbench': True, 'functional_gate': True, 'overall_gate': True,
                     'timeout_occurred': False, 'evaluation_details': json.dumps(details),
                     'evaluation_notes': f"EDA v2 evaluation for {submission_id}: PASSED, S={s:.6f}", **common}
+        if status == 'PASSED' and s is None and str(result.get('summary') or '').startswith("Out of the quest's scope"):
+            # Quest 3 (quest engine) OUT_OF_SCOPE, e.g. more cell instances than the engine judges: "not a fault; no
+            # score". The same on every validator, so a final 0 with the reason, never a system fault that would run
+            # it again on the next validators.
+            return {'overall_score': 0.0, 'functionality_score': 0.0, 'area_score': 0.0, 'delay_score': 0.0,
+                    'power_score': 0.0, 'passed_testbench': False, 'functional_gate': False, 'overall_gate': False,
+                    'timeout_occurred': False, 'evaluation_details': json.dumps(details),
+                    'evaluation_notes': f"EDA v2 evaluation for {submission_id}: out of the quest's scope, no score",
+                    **common}
         if status == 'REJECTED':
             code = next((p.get('code') for p in problems if p.get('code')), None) or \
                 ((report or {}).get('verdict') or {}).get('failure_code')
