@@ -129,6 +129,11 @@ class BatchProcessor:
             logger.error(f"Traceback: {traceback.format_exc()}")
             return False
         finally:
+            # the designs saved for this batch are not needed any more: its results were submitted or dropped (a
+            # batch tried again downloads them again)
+            discard = getattr(self.api_client, 'discard_batch_files', None)
+            if discard is not None:
+                discard(batch_id)
             self.state.current_batch_id = None
             self.state.evaluation_in_progress = False
             self.state.save_state()

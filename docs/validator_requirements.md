@@ -31,7 +31,8 @@ synthesizes every submission. The EDA server sets the hardware needs.
 
 - Linux (Ubuntu 22.04 or 24.04 recommended), Docker with the Compose plugin, `make`, `git`.
 - Outbound internet access to the challenge server and a subtensor endpoint. No inbound port is needed
-  except SSH; **keep the EDA server's port 8080 closed to the internet**.
+  except SSH; **keep the EDA server's port 8080 closed to the internet**, and protect it with a token
+  (`V2_ADMIN_TOKEN` in the EDA server's `.env`, the same value as `EDA_ADMIN_TOKEN` in the validator's `.env`).
 
 ## On the subnet
 

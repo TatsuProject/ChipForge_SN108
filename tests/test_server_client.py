@@ -58,8 +58,11 @@ def keypair():
 def make_client(tmp_path, monkeypatch, keypair):
     monkeypatch.setenv("CHIPFORGE_DATA_DIR", str(tmp_path))
 
-    def make(routes, mode="both"):
-        monkeypatch.setenv("SIGNATURE_MODE", mode)
+    def make(routes, mode=None):                 # None: SIGNATURE_MODE unset, the code's default (v2)
+        if mode is None:
+            monkeypatch.delenv("SIGNATURE_MODE", raising=False)
+        else:
+            monkeypatch.setenv("SIGNATURE_MODE", mode)
         wallet = SimpleNamespace(hotkey=SimpleNamespace(
             ss58_address=keypair.ss58_address, sign=lambda data: keypair.sign(data)))
         return APIClient(SimpleNamespace(challenge_api_url="https://cs.example", validator_secret_key="val_x"),
@@ -82,7 +85,7 @@ SYNC = {
 # --- signatures --------------------------------------------------------------------------
 
 def test_both_mode_sends_v1_and_v2_and_both_verify(make_client, keypair):
-    client = make_client({})
+    client = make_client({}, mode="both")
     form = {"overall_score": "5.0", "passed_testbench": "true"}
     url = "https://cs.example/api/v1/challenges/c1/submissions/s1/submit_score"
     params, headers = client._auth("POST", url, form)
@@ -102,6 +105,12 @@ def test_both_mode_sends_v1_and_v2_and_both_verify(make_client, keypair):
 def test_v2_only_mode_keeps_signatures_out_of_the_url(make_client):
     params, headers = make_client({}, mode="v2")._auth("GET", "https://cs.example/api/v1/validator/sync")
     assert set(params) == {"validator_hotkey"} and "X-Signature" in headers
+
+
+def test_v2_is_the_default_signature_mode(make_client):
+    client = make_client({})
+    params, headers = client._auth("GET", "https://cs.example/api/v1/validator/sync")
+    assert client.signature_mode == "v2" and set(params) == {"validator_hotkey"} and "X-Signature" in headers
 
 
 def test_every_request_gets_a_fresh_nonce(make_client):

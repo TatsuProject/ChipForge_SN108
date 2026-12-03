@@ -9,11 +9,13 @@ import asyncio
 import aiohttp
 import aiofiles
 import hashlib
+import hmac
 import logging
 import os
 import re
 import json
 import secrets
+import shutil
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -110,6 +112,19 @@ def parse_server_time(value) -> Optional[datetime]:
         return None
 
 
+MAX_KILL_EPOCH_JUMP = 1000        # a kill epoch further ahead of the stored one than this is refused (a bad sync)
+EDA_TOKEN_HINT = (": the EDA server has a token (V2_ADMIN_TOKEN in chipforge_eda_server/.env); set the same value "
+                  "as EDA_ADMIN_TOKEN in this validator's .env and restart it")
+
+
+def eda_error_code(body) -> Optional[str]:
+    """The error code of an EDA server answer: {"error": {"code": ..}} (evaluator) or {"error": "CODE"} (gateway)."""
+    err = body.get('error') if isinstance(body, dict) else None
+    if isinstance(err, dict):
+        err = err.get('code')
+    return err if isinstance(err, str) and err else None
+
+
 MIN_EDA_DEADLINE_BUFFER = 300      # seconds before the server's evaluation deadline the validator stops waiting
 
 class APIClient:
@@ -137,7 +152,9 @@ class APIClient:
         
         # Validator authentication
         self.validator_hotkey = self.wallet.hotkey.ss58_address
-        self.signature_mode = os.getenv("SIGNATURE_MODE", "both").lower()   # both | v2 | v1
+        # v2 | both | v1. v2 by default: every ChipForge challenge server verifies v2 (method, path, body and a
+        # single-use nonce); "both" also sends the legacy v1 signature, for old servers only
+        self.signature_mode = (os.getenv("SIGNATURE_MODE") or "v2").strip().lower()
 
         # /validator/sync cache (see _sync)
         self._sync_supported: Optional[bool] = None
@@ -169,6 +186,9 @@ class APIClient:
             self.kill_epoch = int(json.loads(self._kill_file.read_text()).get('epoch', 0))
         except (OSError, ValueError, AttributeError):
             self.kill_epoch = 0
+        # Secret part of every EDA request ID (kept across restarts, so a restarted validator finds its running
+        # evaluation): nobody else can predict an ID and plant a job under it
+        self._rid_key = self._load_rid_key()
         # Requests to the challenge server in progress at once (it refuses more than VALIDATOR_MAX_IN_FLIGHT)
         self._server_slots = asyncio.Semaphore(max(1, int(os.getenv("SERVER_MAX_PARALLEL", "4"))))
         # Seconds kept free before the server's evaluation deadline for submitting scores
@@ -185,6 +205,46 @@ class APIClient:
         self.base_dir = data_path('validator_data')
         self.submissions_dir = self.base_dir / 'submissions'
         self.submissions_dir.mkdir(parents=True, exist_ok=True)
+        # Designs a batch downloaded are deleted once it is done (discard_batch_files); what an older version or a
+        # crash left behind goes now (only the bytes in memory are ever evaluated)
+        for leftover in self.submissions_dir.iterdir():
+            self._remove_tree(leftover)
+
+    @staticmethod
+    def _remove_tree(path: Path) -> None:
+        try:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning(f"Could not delete {path}: {e}")
+
+    def discard_batch_files(self, batch_id) -> None:
+        """Delete the designs saved for a batch (validator_data/submissions/<batch>/): called when its results were
+        submitted or dropped."""
+        batch_dir = self.submissions_dir / path_component(batch_id, 'batch')
+        if batch_dir.exists():
+            self._remove_tree(batch_dir)
+
+    @staticmethod
+    def _load_rid_key() -> bytes:
+        path = data_path('eda_request_key')
+        try:
+            key = bytes.fromhex(path.read_text().strip())
+            if len(key) >= 16:
+                return key
+        except (OSError, ValueError):
+            pass
+        key = secrets.token_bytes(32)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w') as f:
+                f.write(key.hex())
+        except OSError as e:
+            logger.warning(f"Could not save the EDA request key ({e}): request IDs change after a restart")
+        return key
 
     # ------------------------------------------------------------------
     # Signed requests to the challenge server
@@ -197,10 +257,9 @@ class APIClient:
     def _auth(self, method: str, url: str, form: Optional[Dict] = None, raw_body: Optional[bytes] = None) -> tuple:
         """Query params + headers authenticating one request.
 
-        SIGNATURE_MODE=both (default) sends the legacy v1 signature (query params, over
-        f"{hotkey}{iso_ts}") AND the v2 headers. Servers that know v2 use it (it binds the
-        signature to method, path, body and a single-use nonce); older servers ignore the
-        headers and verify v1. Set SIGNATURE_MODE=v2 once every server you talk to has v2.
+        SIGNATURE_MODE=v2 (default) sends the v2 headers only (the signature binds method, path, body and a
+        single-use nonce). SIGNATURE_MODE=both also sends the legacy v1 signature (query params, over
+        f"{hotkey}{iso_ts}") for servers older than v2; v1 sends that one alone.
         """
         params = {'validator_hotkey': self.validator_hotkey}
         headers = {'X-Validator-Secret': self.validator_secret}
@@ -584,6 +643,7 @@ class APIClient:
         """GET /v2/evaluator/<sha>: {phase, error, ...}; {} when the EDA server never saw it; None unreachable."""
         try:
             async with self.session.get(f"{self.eda_server_url}/v2/evaluator/{sha256}",
+                                        headers=self._eda_admin_headers(),
                                         timeout=aiohttp.ClientTimeout(total=15)) as response:
                 if response.status == 404:
                     return {}
@@ -599,18 +659,16 @@ class APIClient:
         form.add_field('evaluator_zip', zip_path.read_bytes(), filename=zip_path.name, content_type='application/zip')
         form.add_field('evaluator_sig', signature, filename=zip_path.name + '.sshsig', content_type='text/plain')
         form.add_field('evaluator_sha256', sha256)
-        headers = {}
-        token = os.getenv("EDA_ADMIN_TOKEN", "").strip()
-        if token:
-            headers['Authorization'] = f"Bearer {token}"
         try:
-            async with self.session.post(f"{self.eda_server_url}/v2/evaluator", data=form, headers=headers,
+            async with self.session.post(f"{self.eda_server_url}/v2/evaluator", data=form,
+                                         headers=self._eda_admin_headers(),
                                          timeout=aiohttp.ClientTimeout(total=600)) as response:
                 body = await json_capped(response)
                 if response.status in (200, 201, 202):
                     return True, None
-                code = (body.get('error') or {}).get('code') if isinstance(body, dict) else None
-                logger.error(f"EDA server refused the evaluator: HTTP {response.status} {str(body)[:300]}")
+                code = eda_error_code(body)
+                logger.error(f"EDA server refused the evaluator: HTTP {response.status} {str(body)[:300]}"
+                             + (EDA_TOKEN_HINT if response.status == 401 else ""))
                 return False, code or f"EDA_HTTP_{response.status}"
         except Exception as e:
             logger.error(f"Sending the evaluator to the EDA server failed: {e!r}")
@@ -948,7 +1006,9 @@ class APIClient:
 
     @staticmethod
     def _eda_admin_headers() -> Dict[str, str]:
-        """The EDA server's admin token (V2_ADMIN_TOKEN there, EDA_ADMIN_TOKEN here), if the operator set one."""
+        """The EDA server's token (V2_ADMIN_TOKEN there, EDA_ADMIN_TOKEN here), if the operator set one. Sent with
+        every /v2/* request but /v2/health: EDA server 1.0.8+ with a token set refuses every other request without
+        it (evaluate, status, jobs, cancel, evaluator installs)."""
         token = os.getenv("EDA_ADMIN_TOKEN", "").strip()
         return {'Authorization': f"Bearer {token}"} if token else {}
 
@@ -1015,6 +1075,14 @@ class APIClient:
             return False
         if epoch <= self.kill_epoch:
             return False
+        if epoch > self.kill_epoch + MAX_KILL_EPOCH_JUMP:
+            # kills are numbered one by one: a jump this large is a bad sync (or a bad server), and remembering it
+            # would make every later real kill look old, so the kill switch would never work again
+            if getattr(self, '_refused_kill_epoch', None) != epoch:        # once per value, not every sync
+                self._refused_kill_epoch = epoch
+                logger.warning(f"Kill switch: refusing epoch {epoch} from the challenge server (this validator is at "
+                               f"{self.kill_epoch}; more than {MAX_KILL_EPOCH_JUMP} ahead, so not remembered)")
+            return False
         self.kill_epoch = epoch                     # evaluations in progress stop at their next check
         try:
             self._kill_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1067,7 +1135,6 @@ class APIClient:
         sha = evaluator_sha256 or await self._v2_active_evaluator()
         if sha:
             keep = {self.eda_request_id(s, batch_id, sha) for s in submissions}
-            keep |= {re.sub(r"[^A-Za-z0-9._-]", "", f"{s}-{self.validator_hotkey[:10]}")[:128] for s in submissions}
             await self._v2_reconcile(keep)
 
         async def one(submission_id: str, data: bytes) -> tuple:
@@ -1082,30 +1149,18 @@ class APIClient:
             evaluations[result[0]] = result[1]
         return evaluations
 
-    async def _legacy_running(self, submission_id: str, sha: str) -> Optional[str]:
-        """The pre-1.0.4 request ID (<submission>-<hotkey>) when the EDA server is still running this design under
-        it with this evaluator (the validator was updated mid-evaluation). Only a running one: a finished one may be
-        a stale result from an earlier evaluation (why 1.0.4 changed the ID)."""
-        legacy = re.sub(r"[^A-Za-z0-9._-]", "", f"{submission_id}-{self.validator_hotkey[:10]}")[:128]
-        try:
-            async with self.session.get(f"{self.eda_server_url}/v2/status/{legacy}",
-                                        timeout=aiohttp.ClientTimeout(total=30)) as response:
-                if response.status != 202:
-                    return None
-                ran = (response.headers.get('X-CF-Evaluator-Sha256') or '').strip().lower()
-                return legacy if not ran or ran == sha else None
-        except Exception:
-            return None
-
     def eda_request_id(self, submission_id: str, batch_id: Optional[str], sha: str) -> str:
         """The EDA server's request ID for one evaluation. The EDA server keeps every request ID it has seen
         and answers a repeated ID with that request's stored result (or REQUEST_ID_CONFLICT when it named another
         evaluator), so each evaluation needs its own ID: the batch (split: the assignment) and the evaluator are
         part of it. The same assignment keeps its ID, so after a restart the validator finds its running
-        evaluation again instead of starting a second one."""
+        evaluation again instead of starting a second one. It ends in a MAC under this validator's own secret key
+        (eda_request_key in the data directory), so nobody else can predict it and plant a job under it for this
+        validator to pick up (pen test, 1.0.12)."""
         tag = re.sub(r"[^A-Za-z0-9]", "", (batch_id or "").removeprefix("split-"))[:16] or "nobatch"
-        raw = f"{submission_id}-{self.validator_hotkey[:10]}-{tag}-{sha[:8]}"
-        return re.sub(r"[^A-Za-z0-9._-]", "", raw)[:96]
+        raw = re.sub(r"[^A-Za-z0-9._-]", "", f"{submission_id}-{self.validator_hotkey[:10]}-{tag}-{sha[:8]}")
+        mac = hmac.new(self._rid_key, f"{submission_id}\n{batch_id or ''}\n{sha}".encode(), hashlib.sha256)
+        return f"{raw[:79]}-{mac.hexdigest()[:16]}"
 
     def _v2_failure(self, submission_id: str, code: str, message: str, **extra) -> Dict:
         return self._generate_fallback_evaluation(submission_id, evaluation_details={
@@ -1130,11 +1185,8 @@ class APIClient:
         submitter = json.loads(chain_commit).get('hotkey') if chain_commit else None
         rid = self.eda_request_id(submission_id, batch_id, sha)
         kill_epoch_at_start = self.kill_epoch
-        legacy = await self._legacy_running(submission_id, sha)
-        if legacy:                      # started before the update to 1.0.4: wait for that run, start no second one
-            logger.info(f"{submission_id}: the EDA server is still running it under its pre-1.0.4 request ID; "
-                        "waiting for that evaluation")
-            rid = legacy
+        design_sha = hashlib.sha256(data).hexdigest()
+        auth = self._eda_admin_headers()
         form = aiohttp.FormData()
         form.add_field('design_zip', data, filename=f'{submission_id}.zip', content_type='application/zip')
         form.add_field('mode', self.eda_mode)
@@ -1148,18 +1200,23 @@ class APIClient:
         logger.debug(f"Sending {submission_id} to the EDA server ({len(data)} bytes, {self.eda_mode}, request {rid}, "
                      f"evaluator {sha[:12]}, up to {budget:.0f}s)")
         try:
-            if not legacy:
-                # the EDA server (1.0.2+) cancels it by itself at this deadline, even if this validator is gone
-                eda_headers = {'X-CF-Request-Id': rid, 'X-CF-Deadline': f"{time.time() + budget:.0f}"}
-                async with self.session.post(f"{self.eda_server_url}/v2/evaluate", data=form, headers=eda_headers,
-                                             timeout=aiohttp.ClientTimeout(total=min(900, max(60, budget)))) as response:
-                    body = await json_capped(response)
-                    if response.status not in (200, 202):
-                        code = (body.get('error') or {}).get('code') if isinstance(body, dict) else None
-                        return self._v2_failure(submission_id, code or 'VALIDATOR_EDA_HTTP_ERROR',
-                                                f"The EDA server refused the evaluation (HTTP {response.status}). Not a "
-                                                "property of the submission.", http_status=response.status,
-                                                where='eda_server')
+            # Always this validator's own design under its own request ID: the EDA server answers a request ID it
+            # already holds for other bytes with 409 REQUEST_ID_CONFLICT, never with that request's result.
+            # The EDA server (1.0.2+) cancels it by itself at this deadline, even if this validator is gone.
+            eda_headers = {'X-CF-Request-Id': rid, 'X-CF-Deadline': f"{time.time() + budget:.0f}", **auth}
+            async with self.session.post(f"{self.eda_server_url}/v2/evaluate", data=form, headers=eda_headers,
+                                         timeout=aiohttp.ClientTimeout(total=min(900, max(60, budget)))) as response:
+                body = await json_capped(response)
+                if response.status not in (200, 202):
+                    if response.status == 401:
+                        logger.error(f"{submission_id}: the EDA server refused the evaluation (HTTP 401)" + EDA_TOKEN_HINT)
+                    return self._v2_failure(submission_id, eda_error_code(body) or 'VALIDATOR_EDA_HTTP_ERROR',
+                                            f"The EDA server refused the evaluation (HTTP {response.status}). Not a "
+                                            "property of the submission.", http_status=response.status,
+                                            where='eda_server')
+                foreign = self._foreign_design(response.headers, None, design_sha)
+                if foreign:
+                    return self._foreign_failure(submission_id, rid, foreign)
             sent_wall, ran_wall = time.time(), None
             while True:
                 if self.kill_epoch > kill_epoch_at_start:
@@ -1171,7 +1228,7 @@ class APIClient:
                     await self._v2_cancel(rid, "the challenge server no longer needs this evaluation")
                     return self._v2_failure(submission_id, 'VALIDATOR_WITHDRAWN', "Stopped: the challenge server "
                                             "no longer needs this evaluation (cancelled or reassigned).")
-                async with self.session.get(f"{self.eda_server_url}/v2/status/{rid}",
+                async with self.session.get(f"{self.eda_server_url}/v2/status/{rid}", headers=auth,
                                             timeout=aiohttp.ClientTimeout(total=60)) as response:
                     if response.status == 202 and ran_wall is None and await self._v2_running(response):
                         ran_wall = time.time()
@@ -1187,6 +1244,10 @@ class APIClient:
                             return self._v2_failure(submission_id, 'VALIDATOR_EDA_WRONG_EVALUATOR',
                                                     f"The EDA server ran evaluator {str(ran)[:16]} instead of "
                                                     f"{sha[:16]}. Not a property of the submission.")
+                        foreign = self._foreign_design(response.headers, result, design_sha)
+                        if foreign:
+                            # never report a result for bytes this validator did not send
+                            return self._foreign_failure(submission_id, rid, foreign)
                         return {**self._transform_v2(result, submission_id), 'evaluator_sha256': ran or sha}
                     if response.status != 202:
                         return self._v2_failure(submission_id, 'VALIDATOR_EDA_HTTP_ERROR',
@@ -1204,6 +1265,36 @@ class APIClient:
             return self._v2_failure(submission_id, 'VALIDATOR_EDA_UNREACHABLE',
                                     "The validator could not reach its EDA server. Not a property of the submission.",
                                     error=str(e)[:300])
+
+    @staticmethod
+    def _foreign_design(headers, result, design_sha: str) -> Optional[str]:
+        """The sha256 of the design an EDA answer belongs to, when it names one that is not the design this validator
+        sent (else None). Named by the gateway (X-CF-Design-Sha256, EDA server 1.0.8+: the loader's record of the
+        uploaded bytes) and, when the evaluator echoes it, by the chain_commit in the result or its public report."""
+        named = [(headers or {}).get('X-CF-Design-Sha256')]
+        if isinstance(result, dict):
+            for holder in (result, result.get('public_report')):
+                cc = holder.get('chain_commit') if isinstance(holder, dict) else None
+                if isinstance(cc, str):
+                    try:
+                        cc = json.loads(cc)
+                    except ValueError:
+                        cc = None
+                if isinstance(cc, dict):
+                    named.append(cc.get('package_sha256'))
+        for value in named:
+            if value is not None and str(value).strip().lower() != design_sha:
+                return str(value)[:64]
+        return None
+
+    def _foreign_failure(self, submission_id: str, rid: str, foreign: str) -> Dict:
+        logger.error(f"{submission_id}: the EDA server's answer for request {rid} is for another design (sha256 "
+                     f"{foreign[:16]}..., not the one this validator sent): not reported. Someone else may be using "
+                     "this EDA server: set V2_ADMIN_TOKEN there and the same EDA_ADMIN_TOKEN here")
+        self._cancel_later(rid, "its result belongs to another design")
+        return self._v2_failure(submission_id, 'VALIDATOR_EDA_FOREIGN_RESULT',
+                                "The validator's EDA server answered with the result of another design. Not a "
+                                "property of the submission.", where='validator')
 
     @staticmethod
     def _was_cancelled(result) -> bool:

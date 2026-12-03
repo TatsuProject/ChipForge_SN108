@@ -283,8 +283,12 @@ Pull and run Chipforge EDA Server:
 ```
 https://github.com/TatsuProject/chipforge_eda_server
 ```
-The EDA server has no API key: keep its port (8080) closed to the internet, or bind it to
-`127.0.0.1` on the validator machine.
+Protect the EDA server with a token: generate one with `openssl rand -hex 32`, put it in the EDA server's `.env`
+as `V2_ADMIN_TOKEN=<token>` and the **same value** in this validator's `.env` as `EDA_ADMIN_TOKEN=<token>`. With a
+token set, the EDA server (1.0.8+) refuses every request but `GET /v2/health` that does not carry it (evaluations,
+results, cancels, evaluator installs), so nobody else who can reach port 8080 can queue jobs on it or tamper with
+your evaluations. Update the EDA server first, then set the token on both sides, then restart the validator.
+Still keep its port (8080) closed to the internet, or bind it to `127.0.0.1` on the validator machine.
 
 Set parameters in `.env` (see `.env.example`; defaults are for mainnet): the validator's wallet is `VALIDATOR_WALLET_DIR`,
 `VALIDATOR_WALLET_NAME`, `VALIDATOR_HOTKEY`, and `VALIDATOR_SECRET_KEY` goes there too (never on the
@@ -514,6 +518,8 @@ make status
 4. **EDA Tool Integration**
    - `curl http://localhost:8080/health` on the validator machine must answer `{"status": "ok"}`
    - `EDA_SERVER_URL` in `.env` must point at it (with Docker host networking, `localhost` is the host)
+   - `the EDA server refused the evaluation (HTTP 401)` in the log: the EDA server has a token; set
+     `EDA_ADMIN_TOKEN` in `.env` to its `V2_ADMIN_TOKEN` and restart the validator
    - The EDA server's own README covers its setup and logs (`make logs` there)
 
 5. **Settings missing after an update**

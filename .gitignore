@@ -181,6 +181,8 @@ validator_data/
 emission_state.json
 validator_state.json
 banned_coldkeys.json
+kill_epoch.json
+eda_request_key
 watchdog.py
 
 # Docker runtime state (make up / make backup-state)

@@ -499,15 +499,136 @@ async def test_each_assignment_gets_its_own_eda_request_id(v2_client):
     assert client.eda_request_id("s1", None, V2_SHA).startswith("s1-")
 
 
-async def test_updated_mid_evaluation_waits_for_the_running_one(v2_client):
-    """Restarted on 1.0.4+ while the EDA server still runs the design under the old request ID: no second
-    evaluation is started; the running one's result is reported."""
-    legacy = f"s1-{v2_client(V2Server(_v2_result())).validator_hotkey[:10]}"
-    server = V2Server(_v2_result(), running=[legacy])
+# --- pen test (1.0.12): a third party that can reach the EDA server cannot make the validator report its result ---
+
+ATTACKER_PKG = "ef" * 32          # sha256 of a design planted by someone else
+
+
+def _planted_result():
+    """What the EDA server holds for a job someone else planted: a genuine result for ANOTHER design."""
+    return {**_v2_result("REJECTED", None, problems=[{"code": "NPU_PORT_MISMATCH", "fault": "miner"}]),
+            "public_report": {"schema": "cf-public-report/1", "verdict": {"status": "REJECTED"},
+                              "chain_commit": {"package_sha256": ATTACKER_PKG, "hotkey": "5Attacker"}}}
+
+
+async def test_a_job_planted_under_the_legacy_request_id_is_never_adopted(v2_client):
+    """The pen test's PoC: a job planted under the pre-1.0.4 ID <submission>-<hotkey[:10]> (both public) used to be
+    adopted: the validator never sent the design and reported the planted job's verdict for the victim. Now the
+    validator always sends its own design under its own ID, and reports that evaluation."""
+    probe = v2_client(V2Server(_v2_result()))
+    legacy = f"victimsub-{probe.validator_hotkey[:10]}"
+    server = V2Server(_v2_result(), polls=3, running=[legacy])      # the planted job exists on the EDA server
+    client = v2_client(server)
+    victim = b"PK-victim-design-that-would-pass"
+    client.chain_commits["victimsub"] = _commit(victim)
+    ev = (await client.evaluate_submissions_with_eda_server("c1", {"victimsub": victim},
+                                                            batch_id="split-0123456789abcdef"))["victimsub"]
+    assert len(server.forms) == 1                                     # the victim's design WAS sent
+    form = server.forms[0]
+    assert form["request_id"] != legacy and form["design_zip"] == victim
+    assert ev["eval_status"] == "PASSED" and ev["overall_score"] == 4.06   # its own evaluation, not the planted one
+    assert not hasattr(client, "_legacy_running")
+
+
+async def test_a_result_for_another_design_is_never_reported(v2_client):
+    """Even if a job for other bytes sits under the validator's request ID, its result is a validator-side system
+    failure (never the miner's 0), and the public report of the other design is not passed on."""
+    server = V2Server(_planted_result())
+    client = v2_client(server)
+    victim = b"PK-victim"
+    client.chain_commits["s1"] = _commit(victim)
+    ev = (await client.evaluate_submissions_with_eda_server("c1", {"s1": victim}, batch_id="split-abc"))["s1"]
+    d = json.loads(ev["evaluation_details"])
+    assert d["code"] == "VALIDATOR_EDA_FOREIGN_RESULT" and d["where"] == "validator"
+    assert ev.get("eval_status") is None and not ev.get("public_report_gz") and "REJECTED" not in ev["evaluation_notes"]
+    await asyncio.sleep(0.05)
+    assert server.cancelled == [server.forms[0]["request_id"]]       # the foreign job does not hold the machine
+
+
+class _DesignHeader(V2Server):
+    """EDA server 1.0.8+: the gateway names the sha256 of the bytes a request holds (X-CF-Design-Sha256)."""
+    def __init__(self, result, design_sha, **kw):
+        super().__init__(result, **kw)
+        self.design_sha = design_sha
+
+    def __call__(self, kw):
+        r = super().__call__(kw)
+        if "/v2/status/" in kw.get("url", "") or "data" in kw:
+            r.headers = {**r.headers, "X-CF-Design-Sha256": self.design_sha}
+        return r
+
+
+async def test_the_gateways_design_hash_must_be_the_sent_design(v2_client):
+    victim = b"PK-victim"
+    ok = v2_client(_DesignHeader(_v2_result(), hashlib.sha256(victim).hexdigest()))
+    ok.chain_commits["s1"] = _commit(victim)
+    ev = (await ok.evaluate_submissions_with_eda_server("c1", {"s1": victim}))["s1"]
+    assert ev["eval_status"] == "PASSED"
+    bad = v2_client(_DesignHeader(_v2_result(), ATTACKER_PKG))
+    bad.chain_commits["s1"] = _commit(victim)
+    ev = (await bad.evaluate_submissions_with_eda_server("c1", {"s1": victim}))["s1"]
+    assert json.loads(ev["evaluation_details"])["code"] == "VALIDATOR_EDA_FOREIGN_RESULT"
+
+
+async def test_a_request_id_held_for_other_bytes_is_a_system_failure(v2_client):
+    """The EDA server answers a known request ID with other bytes 409 REQUEST_ID_CONFLICT: not the miner's fault."""
+    server = V2Server(_v2_result(), evaluate_status=409)
     client = v2_client(server)
     client.chain_commits["s1"] = _commit(b"PK")
     ev = (await client.evaluate_submissions_with_eda_server("c1", {"s1": b"PK"}, batch_id="split-abc"))["s1"]
-    assert server.forms == [] and ev["overall_score"] == 4.06
+    d = json.loads(ev["evaluation_details"])
+    assert d["status"] == "eda_system_error" and d["http_status"] == 409 and ev.get("eval_status") is None
+
+
+def test_request_ids_cannot_be_predicted_by_others(client_factory, tmp_path, monkeypatch):
+    """The ID ends in a MAC under a key only this validator has (kept across restarts)."""
+    one = client_factory(lambda kw: FakeResponse(), with_testcases=False)
+    rid = one.eda_request_id("s1", "split-abc", V2_SHA)
+    assert client_factory(lambda kw: FakeResponse(), with_testcases=False).eda_request_id("s1", "split-abc", V2_SHA) == rid
+    key = (tmp_path / "eda_request_key")
+    assert key.is_file() and (key.stat().st_mode & 0o077) == 0
+    monkeypatch.setenv("CHIPFORGE_DATA_DIR", str(tmp_path / "other"))     # another validator, same hotkey prefix
+    other = client_factory(lambda kw: FakeResponse(), with_testcases=False)
+    assert other.eda_request_id("s1", "split-abc", V2_SHA) != rid
+    assert rid.startswith("s1-5Validator-abc-abababab-") and len(rid.rsplit("-", 1)[1]) == 16
+
+
+async def test_the_eda_token_goes_with_every_request_but_health(v2_client, monkeypatch):
+    """EDA server 1.0.8+ with V2_ADMIN_TOKEN refuses every /v2/* request but /v2/health without it."""
+    monkeypatch.setenv("EDA_ADMIN_TOKEN", "s3cret")
+    seen = []
+
+    class Recording(V2Server):
+        def __call__(self, kw):
+            seen.append(kw)
+            return super().__call__(kw)
+    server = Recording(_v2_result(), polls=1)
+    client = v2_client(server)
+    client.chain_commits["s1"] = _commit(b"PK")
+    await client.evaluate_submissions_with_eda_server("c1", {"s1": b"PK"}, batch_id="split-abc")
+    await client._v2_cancel("r1", "test")
+    await client.eda_evaluator_state(V2_SHA)
+    paths = {}
+    for kw in seen:
+        path = kw["url"].split("/v2/", 1)[1].split("/", 1)[0]
+        paths.setdefault(path, []).append((kw.get("headers") or {}).get("Authorization"))
+    assert set(paths) >= {"health", "jobs", "evaluate", "status", "cancel", "evaluator"}
+    for path, auths in paths.items():
+        assert all(a == (None if path == "health" else "Bearer s3cret") for a in auths), path
+
+
+async def test_a_refused_token_is_a_system_failure_with_a_hint(v2_client, caplog):
+    class NoToken(V2Server):
+        def __call__(self, kw):
+            if "data" in kw:
+                return FakeResponse(status=401, json_data={"error": "ADMIN_TOKEN_REQUIRED", "message": "x"})
+            return super().__call__(kw)
+    client = v2_client(NoToken(_v2_result()))
+    client.chain_commits["s1"] = _commit(b"PK")
+    ev = (await client.evaluate_submissions_with_eda_server("c1", {"s1": b"PK"}))["s1"]
+    d = json.loads(ev["evaluation_details"])
+    assert d["code"] == "ADMIN_TOKEN_REQUIRED" and d["http_status"] == 401
+    assert "EDA_ADMIN_TOKEN" in caplog.text
 
 
 # --- an evaluation nobody waits for must not hold the EDA server (EDA server 1.0.2+) -------------------------
@@ -693,6 +814,20 @@ async def test_a_kill_that_already_ended_is_only_remembered(v2_client):
     assert server.cancelled == [] and client.kill_epoch == 4
 
 
+async def test_a_kill_epoch_far_ahead_is_refused(v2_client, caplog):
+    """One bad sync must not disable the kill switch for good: an epoch more than 1000 ahead is not remembered."""
+    server = V2Server(_v2_result())
+    client = v2_client(server)
+    assert await client.on_kill({"epoch": 3, "active": True})
+    assert not await client.on_kill({"epoch": 3 + 1001, "active": True})
+    assert not await client.on_kill({"epoch": 3 + 1001, "active": True})
+    assert client.kill_epoch == 3 and server.cancelled == ["ALL"]
+    assert caplog.text.count("refusing epoch 1004") == 1                   # logged once, not every sync
+    assert v2_client(server).kill_epoch == 3                              # not written to disk either
+    assert await client.on_kill({"epoch": 4, "active": True})              # the next real kill still works
+    assert await client.on_kill({"epoch": 4 + 1000, "active": False}) is False and client.kill_epoch == 1004
+
+
 async def test_a_kill_stops_the_evaluation_in_progress(v2_client):
     server = V2Server(_v2_result(), polls=10 ** 6, phase="running")
     client = v2_client(server)
@@ -739,6 +874,45 @@ async def test_killed_designs_are_not_reported(tmp_path, monkeypatch):
     state = MagicMock()
     ok = await BatchProcessor(Api(), state).process_batch("c1", {"batch_id": "split-x", "submissions": [{"submission_id": "s1"}]})
     assert ok is False and submitted == [] and state.mark_batch_evaluated.called
+
+
+async def test_a_batchs_designs_are_deleted_once_it_is_done(client_factory, tmp_path, monkeypatch):
+    """validator_data/submissions/<batch>/ is deleted after the results were submitted, and also when the batch
+    ends without a result; folders an older version left are deleted at start."""
+    from validator_utils.batch_processor import BatchProcessor
+    client = client_factory(lambda kw: FakeResponse(), with_testcases=False)
+    content = b"PK-design"
+
+    async def fake_download(challenge_id, submission_id):
+        return {"content": content, "filename": f"{submission_id}.zip", "submission_id": submission_id}
+    client.download_submission = fake_download
+    evaluated = {"overall_score": 1.0, "eval_status": "PASSED", "evaluation_details": "{}"}
+    saw = []
+
+    async def fake_evaluate(cid, subs, **kw):
+        saw.append((client.submissions_dir / "split-a" / "s1.zip").is_file())
+        return {sid: dict(evaluated) for sid in subs}
+
+    async def fake_submit(cid, evs):
+        return {s: True for s in evs}
+    client.evaluate_submissions_with_eda_server = fake_evaluate
+    client.submit_all_evaluations = fake_submit
+    batch = {"batch_id": "split-a", "submissions": [{"submission_id": "s1", "file_hash": hashlib.sha256(content).hexdigest()}]}
+    assert await BatchProcessor(client, MagicMock()).process_batch("c1", batch)
+    assert saw == [True] and not (client.submissions_dir / "split-a").exists()
+
+    async def broken_evaluate(cid, subs, **kw):
+        raise RuntimeError("EDA server gone")
+    client.evaluate_submissions_with_eda_server = broken_evaluate
+    batch["batch_id"] = "split-b"
+    assert not await BatchProcessor(client, MagicMock()).process_batch("c1", batch)
+    assert not (client.submissions_dir / "split-b").exists()
+
+    old = client.submissions_dir / "split-old"
+    old.mkdir()
+    (old / "x.zip").write_bytes(b"PK")
+    client_factory(lambda kw: FakeResponse(), with_testcases=False)
+    assert not old.exists() and client.submissions_dir.is_dir()
 
 
 def test_the_validator_keeps_at_least_five_minutes(client_factory, monkeypatch):
