@@ -235,12 +235,20 @@ async def test_heartbeat_loop_posts_until_cancelled(make_client):
 
 
 async def test_heartbeat_loop_survives_errors(make_client):
+    """Server errors never stop the loop (a 404 twice in a row does: the run is withdrawn, see test_eda_evaluation)."""
     import asyncio
-    client = make_client({"/api/v1/validator/assignments/split-abc/heartbeat": lambda m, kw: Resp(404, {})})
+    client = make_client({"/api/v1/validator/assignments/split-abc/heartbeat": lambda m, kw: Resp(500, {})})
     task = asyncio.create_task(client.heartbeat_loop("split-abc", every_seconds=0.01))
     await asyncio.sleep(0.05)
-    assert not task.done()
+    assert not task.done() and client.withdrawn_batches == set()
     task.cancel()
+
+
+async def test_heartbeat_loop_withdraws_on_two_404s(make_client):
+    import asyncio
+    client = make_client({"/api/v1/validator/assignments/split-abc/heartbeat": lambda m, kw: Resp(404, {})})
+    await asyncio.wait_for(client.heartbeat_loop("split-abc", every_seconds=0.01), timeout=5)
+    assert client.withdrawn_batches == {"split-abc"}
 
 
 async def test_oversized_server_response_is_refused(make_client, monkeypatch):

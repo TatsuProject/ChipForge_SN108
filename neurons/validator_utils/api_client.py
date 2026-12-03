@@ -161,6 +161,9 @@ class APIClient:
         self.eda_late_start_seconds = float(os.getenv("EDA_LATE_START_SECONDS", "900"))
         self._bg_cancels: set = set()          # cancels in flight (a reference keeps each task alive)
         # Kill switch: the newest kill (challenge server KILL_EVALUATIONS) this validator has acted on
+        # Split assignments the challenge server no longer needs (its heartbeat refused twice: the run was
+        # cancelled, or the design went to another validator): their evaluation stops without a result
+        self.withdrawn_batches: set = set()
         self._kill_file = data_path('kill_epoch.json')
         try:
             self.kill_epoch = int(json.loads(self._kill_file.read_text()).get('epoch', 0))
@@ -465,20 +468,31 @@ class APIClient:
             return batch
         return None
 
-    async def heartbeat(self, batch_id: str) -> bool:
-        """Split mode: tell the challenge server this validator is still evaluating its assignment."""
+    async def heartbeat(self, batch_id: str) -> Optional[int]:
+        """Split mode: tell the challenge server this validator is still evaluating its assignment. Returns the
+        HTTP status (200: still wanted; 404: the server no longer has this assignment; None: unreachable)."""
         status, _, _ = await self._signed(
             "POST", f"{self.api_url}/api/v1/validator/assignments/{batch_id}/heartbeat", timeout=15)
-        return status == 200
+        return status
 
     async def heartbeat_loop(self, batch_id: str, every_seconds: Optional[float] = None) -> None:
         """Heartbeats until cancelled (the evaluation finished). Missing heartbeats make the server hand the
-        design to another validator, so the loop never stops on errors."""
+        design to another validator, so the loop never stops on errors. Two refusals in a row (HTTP 404: the server
+        cancelled the run because the design no longer needs it, or gave the design to another validator) withdraw
+        the assignment: the evaluation stops, the EDA server cancels it, and no result is sent (it would be refused)."""
         every = every_seconds or float(os.getenv("SPLIT_HEARTBEAT_SECONDS", "300"))
+        refused = 0
         while True:
             try:
-                if not await self.heartbeat(batch_id):
-                    logger.warning(f"Heartbeat for {batch_id} not accepted (assignment expired or reassigned)")
+                status = await self.heartbeat(batch_id)
+                refused = refused + 1 if status == 404 else 0
+                if refused >= 2:
+                    logger.warning(f"Assignment {batch_id} is no longer needed by the challenge server (heartbeat "
+                                   "refused twice): stopping its evaluation")
+                    self.withdrawn_batches.add(batch_id)
+                    return
+                if status != 200:
+                    logger.warning(f"Heartbeat for {batch_id} not accepted (HTTP {status})")
             except Exception as e:
                 logger.warning(f"Heartbeat for {batch_id} failed: {e}")
             await asyncio.sleep(every)
@@ -1152,6 +1166,11 @@ class APIClient:
                     # kill switch: the server took the design back; no result is sent for it
                     return self._v2_failure(submission_id, 'VALIDATOR_KILLED', "Stopped by the challenge server's "
                                             "kill switch; the design went back to the queue.")
+                if batch_id and batch_id in self.withdrawn_batches:
+                    # the server no longer needs this run: free the EDA server, send no result
+                    await self._v2_cancel(rid, "the challenge server no longer needs this evaluation")
+                    return self._v2_failure(submission_id, 'VALIDATOR_WITHDRAWN', "Stopped: the challenge server "
+                                            "no longer needs this evaluation (cancelled or reassigned).")
                 async with self.session.get(f"{self.eda_server_url}/v2/status/{rid}",
                                             timeout=aiohttp.ClientTimeout(total=60)) as response:
                     if response.status == 202 and ran_wall is None and await self._v2_running(response):

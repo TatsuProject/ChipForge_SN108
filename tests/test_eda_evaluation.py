@@ -756,3 +756,73 @@ def test_out_of_the_quests_scope_is_a_final_no_score():
     ev = APIClient._transform_v2(APIClient.__new__(APIClient), result, "s1")
     assert ev["overall_score"] == 0.0 and ev["eval_status"] == "PASSED" and not ev["timeout_occurred"]
     assert "FAILED" not in ev["evaluation_notes"].upper()          # the server never treats it as a failed run
+
+
+# --- runs the challenge server no longer needs (neuron 1.0.12) ------------------------------------------------
+
+async def test_two_refused_heartbeats_withdraw_the_assignment(v2_client):
+    client = v2_client(V2Server(_v2_result()))
+    answers = iter([200, 404, 200, 404, 404, 200])
+    calls = []
+
+    async def hb(batch_id):
+        calls.append(batch_id)
+        return next(answers)
+    client.heartbeat = hb
+    await asyncio.wait_for(client.heartbeat_loop("split-abc", every_seconds=0.01), timeout=5)
+    assert len(calls) == 5 and client.withdrawn_batches == {"split-abc"}    # one 404 alone is not enough
+
+
+async def test_an_unreachable_server_never_withdraws(v2_client):
+    client = v2_client(V2Server(_v2_result()))
+
+    async def hb(batch_id):
+        return None
+    client.heartbeat = hb
+    task = asyncio.create_task(client.heartbeat_loop("split-abc", every_seconds=0.01))
+    await asyncio.sleep(0.2)
+    task.cancel()
+    assert client.withdrawn_batches == set()
+
+
+async def test_a_withdrawn_assignment_stops_and_frees_the_eda_server(v2_client):
+    server = V2Server(_v2_result(), polls=10 ** 6, phase="running")
+    client = v2_client(server)
+    client.chain_commits["s1"] = _commit(b"PK")
+
+    async def withdraw_soon():
+        await asyncio.sleep(0.2)
+        client.withdrawn_batches.add("split-abc")
+    task = asyncio.create_task(withdraw_soon())
+    ev = (await client.evaluate_submissions_with_eda_server("c1", {"s1": b"PK"}, deadline=_short(client, 60),
+                                                            batch_id="split-abc"))["s1"]
+    await task
+    assert json.loads(ev["evaluation_details"])["code"] == "VALIDATOR_WITHDRAWN" and not ev.get("timeout_occurred")
+    assert server.cancelled == [server.forms[0]["request_id"]]
+
+
+async def test_another_assignment_is_not_affected(v2_client):
+    server = V2Server(_v2_result())
+    client = v2_client(server)
+    client.chain_commits["s1"] = _commit(b"PK")
+    client.withdrawn_batches.add("split-other")
+    ev = (await client.evaluate_submissions_with_eda_server("c1", {"s1": b"PK"}, deadline=_short(client, 60),
+                                                            batch_id="split-abc"))["s1"]
+    assert ev["overall_score"] > 0 and server.cancelled == []
+
+
+async def test_withdrawn_designs_are_not_reported(tmp_path, monkeypatch):
+    from validator_utils.batch_processor import BatchProcessor
+    monkeypatch.setenv("CHIPFORGE_DATA_DIR", str(tmp_path))
+    submitted = []
+    gone = {"overall_score": 0.0, "evaluation_details": json.dumps({"code": "VALIDATOR_WITHDRAWN"})}
+
+    class Api:
+        already_evaluated = set()
+        async def download_batch_submissions(self, cid, batch): return {"s1": b"PK"}
+        async def evaluate_submissions_with_eda_server(self, *a, **k): return {"s1": gone}
+        async def submit_all_evaluations(self, cid, evs):
+            submitted.append(evs); return {s: True for s in evs}
+    state = MagicMock()
+    ok = await BatchProcessor(Api(), state).process_batch("c1", {"batch_id": "split-x", "submissions": [{"submission_id": "s1"}]})
+    assert ok is False and submitted == [] and state.mark_batch_evaluated.called
