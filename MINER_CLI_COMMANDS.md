@@ -207,6 +207,42 @@ python3 python_scripts/miner_cli.py submit solution.zip \
 - Submission ID
 - Submission status
 
+#### Submission fee
+
+The subnet can charge a small fee in TAO for each submission (`miner_cli.py fee` shows whether it does, the amount
+and the fee wallet). When it does, `submit` handles it:
+
+1. The server first checks that it would take your submission (window, cooldown, one design at a time). Nothing is
+   paid if it would not.
+2. The CLI shows the amount and the fee wallet and asks before sending (`--yes` skips the question). The transfer is
+   made from your **coldkey** and the CLI waits until its block is finalized (about half a minute).
+3. The design is uploaded with the payment reference (`<block number>-<extrinsic index>`, e.g. `8657950-6`).
+
+```bash
+python3 python_scripts/miner_cli.py fee                                   # the fee, your credits, your payments
+python3 python_scripts/miner_cli.py submit solution.zip                   # pay from your coldkey, then submit
+python3 python_scripts/miner_cli.py submit solution.zip --yes             # the same, without the question
+python3 python_scripts/miner_cli.py submit solution.zip --payment 8657950-6   # you already paid (see below)
+```
+
+Good to know:
+
+- **Coldkey not on this machine?** Send the fee yourself (for example `btcli wallet transfer`) from the coldkey that
+  owns your hotkey, or from the hotkey itself, to the fee wallet, then submit with `--payment <block>-<extrinsic
+  index>` (shown by btcli and by block explorers; `8657950-0006` works too).
+- **You never pay twice for one submission.** A payment is used up only when a submission is accepted. If the upload
+  fails, the payment is remembered in `~/.chipforge/fee_payments.json` and your next `submit` uses it.
+- **Exact amount or more.** Less than the fee is refused and cannot be topped up; more is accepted and kept.
+- **The payment must be recent** (see `fee`: "Use within") and comes from your hotkey or its coldkey. Each transfer
+  pays for one submission.
+- **`replace` is free**; **`withdraw` gives the fee back as a credit** that pays for your next submission.
+- **Credits**: if a submission is lost through a fault on the subnet's side, the team gives you a credit. A credit is
+  used before anything is paid.
+- **No refunds in TAO.** Paid and it was not accepted? Send the payment reference and your hotkey to the team; every
+  payment can be checked on chain.
+- The CLI never sends more than 1 TAO for one submission, whatever the server asks (`MAX_SUBMISSION_FEE_TAO`).
+- `--chain_endpoint ws://...` (or `SUBTENSOR_CHAIN_ENDPOINT`) pays through your own node.
+
 ---
 
 ### 5. `replace` - Replace Your Queued Submission

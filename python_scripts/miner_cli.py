@@ -11,6 +11,7 @@ import argparse
 import requests
 import hashlib
 import secrets
+import time
 import zipfile
 from pathlib import Path
 from datetime import datetime, timezone
@@ -32,6 +33,99 @@ MAX_FILE_SIZE_MB = int(os.getenv("MAX_SUBMISSION_SIZE_MB", "50"))
 MAX_FILE_SIZE = MAX_FILE_SIZE_MB * 1024 * 1024
 
 
+# Submission fee (when the subnet charges one). The CLI never pays more than this for one submission,
+# whatever the server asks for.
+MAX_FEE_TAO = float(os.getenv("MAX_SUBMISSION_FEE_TAO", "1"))
+# Payments made from this machine are remembered here, so a payment whose upload failed is used by the
+# next submit and never paid twice.
+FEE_STORE = Path(os.getenv("CHIPFORGE_HOME", "~/.chipforge")).expanduser() / "fee_payments.json"
+# Refusals after which the same payment will never be accepted (so it is not offered again)
+FEE_FINAL_REFUSALS = ("already_used", "wrong_sender", "underpaid", "too_old", "no_transfer")
+
+
+class FeePayments:
+    """The submission-fee payments made from this machine: {reference: {...}} in a small JSON file."""
+
+    def __init__(self, path: Path = None):
+        self.path = Path(path) if path else FEE_STORE
+
+    def _load(self) -> Dict:
+        try:
+            data = json.loads(self.path.read_text())
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save(self, data: Dict) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True))
+        os.chmod(tmp, 0o600)
+        tmp.replace(self.path)
+
+    def add(self, reference: str, network: str, hotkey: str, address: str, amount_tao: str) -> None:
+        data = self._load()
+        data[f"{network}:{reference}"] = {
+            "reference": reference, "network": network, "hotkey": hotkey, "address": address,
+            "amount_tao": str(amount_tao), "paid_at": datetime.now(timezone.utc).isoformat(), "status": "unused"}
+        self._save(data)
+
+    def mark(self, reference: str, network: str, status: str, note: str = "") -> None:
+        data = self._load()
+        row = data.get(f"{network}:{reference}")
+        if row is not None:
+            row["status"], row["note"] = status, note
+            row["updated_at"] = datetime.now(timezone.utc).isoformat()
+            self._save(data)
+
+    def unused(self, network: str, hotkey: str, address: str, amount_rao: int, max_age_hours: float) -> List[Dict]:
+        """Payments not used yet that the server would still accept: same network, hotkey and fee wallet,
+        at least the fee, young enough. Oldest first."""
+        out = []
+        for row in self._load().values():
+            try:
+                age_h = (datetime.now(timezone.utc) - datetime.fromisoformat(row["paid_at"])).total_seconds() / 3600
+                paid_rao = round(float(row["amount_tao"]) * 1e9)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if (row.get("status") == "unused" and row.get("network") == network and row.get("hotkey") == hotkey
+                    and row.get("address") == address and paid_rao >= int(amount_rao) and age_h < float(max_age_hours)):
+                out.append(row)
+        return sorted(out, key=lambda r: r["paid_at"])
+
+    def all(self) -> List[Dict]:
+        return sorted(self._load().values(), key=lambda r: r.get("paid_at", ""))
+
+
+class FeePaymentError(Exception):
+    """The fee could not be paid, or was paid but its reference could not be read (the message says which)."""
+
+
+def pay_submission_fee(wallet, fee: Dict, chain_endpoint: Optional[str] = None) -> str:
+    """Send the submission fee from the wallet's coldkey to the subnet's fee wallet and wait until the
+    block is finalized. Returns the payment reference "<block number>-<extrinsic index>"."""
+    amount = bt.Balance.from_rao(int(fee["amount_rao"]))
+    subtensor = bt.Subtensor(network=chain_endpoint or fee.get("network") or "finney")
+    try:
+        response = subtensor.transfer(wallet=wallet, destination_ss58=fee["address"], amount=amount,
+                                      wait_for_inclusion=True, wait_for_finalization=True)
+        if not response.success:
+            raise FeePaymentError(f"The transfer was not made: {response.message}")
+        receipt = response.extrinsic_receipt
+        try:
+            return receipt.get_extrinsic_identifier()
+        except Exception as e:
+            raise FeePaymentError(
+                f"The transfer WAS made (block hash {getattr(receipt, 'block_hash', '?')}, extrinsic hash "
+                f"{getattr(receipt, 'extrinsic_hash', '?')}) but its reference could not be read ({e}). Do not pay "
+                f"again: look the transfer up in an explorer and submit with --payment <block>-<extrinsic index>.")
+    finally:
+        try:
+            subtensor.close()
+        except Exception:
+            pass
+
+
 class SolutionSubmitter:
     """Handles solution submission to ChipForge challenge server"""
     
@@ -42,6 +136,9 @@ class SolutionSubmitter:
         
         # Load private key for signatures
         self.miner_hotkey = self.wallet.hotkey.ss58_address
+        # Why the last generate-submission-id / submit call was refused: {status, code, message, retry_after}
+        self.last_error: Dict = {}
+        self.last_result: Dict = {}       # the server's answer to the last accepted submission
         
         logger.info(f"Solution Submitter initialized")
         logger.info(f"Miner hotkey: {self.miner_hotkey}")
@@ -153,6 +250,37 @@ class SolutionSubmitter:
             logger.error(f"Error getting active challenge: {e}")
             return None
     
+    def _remember_error(self, response) -> Dict:
+        """Keep why the server refused a request: {status, code, message, retry_after}. The submission-fee
+        checks answer with detail = {"code": ..., "message": ...}; everything else with a plain text."""
+        code, message = None, None
+        try:
+            detail = response.json().get('detail')
+        except (ValueError, AttributeError):
+            detail = None
+        if isinstance(detail, dict):
+            code, message = detail.get('code'), detail.get('message') or detail.get('reason')
+        elif isinstance(detail, str):
+            message = detail
+        try:
+            retry_after = int(response.headers.get('Retry-After') or 0)
+        except (TypeError, ValueError):
+            retry_after = 0
+        self.last_error = {"status": response.status_code, "code": code,
+                           "message": message or (response.text or "")[:300], "retry_after": retry_after}
+        return self.last_error
+
+    def fee_info(self, challenge_id: str) -> Dict:
+        """The subnet's submission fee as it applies to this hotkey ({"enabled": False} when there is none)."""
+        try:
+            response = requests.get(f"{self.api_url}/api/v1/challenges/{challenge_id}/info",
+                                    params={"hotkey": self.miner_hotkey}, timeout=30)
+            if response.status_code == 200:
+                return response.json().get('submission_fee') or {"enabled": False}
+        except Exception as e:
+            logger.error(f"Error reading the submission fee: {e}")
+        return {"enabled": False}
+
     @staticmethod
     def _paused_message(response) -> Optional[str]:
         """The subnet's message when submissions are paused (HTTP 503 with detail.paused), else None."""
@@ -184,8 +312,11 @@ class SolutionSubmitter:
                 logger.info(f"Generated submission ID: {result['submission_id']}")
                 return result
             paused = self._paused_message(response)
+            err = self._remember_error(response)
             if paused:
                 logger.error(f"Submissions are paused by the subnet: {paused}. Try again later.")
+            elif err["code"]:
+                logger.error(f"The server refused a new submission ({err['code']}): {err['message']}")
             else:
                 logger.error(f"Failed to generate submission ID: {response.status_code} - {response.text}")
             return None
@@ -195,8 +326,10 @@ class SolutionSubmitter:
             return None
     
     def submit_solution(self, challenge_id: str, submission_data: Dict, solution_zip_path: Path,
-                        replaces: Optional[str] = None) -> bool:
-        """Submit solution to challenge server (replaces: a queued submission of ours it replaces)"""
+                        replaces: Optional[str] = None, payment: Optional[str] = None) -> bool:
+        """Submit solution to challenge server (replaces: a queued submission of ours it replaces;
+        payment: reference of the submission-fee transfer, when the subnet charges a fee)"""
+        self.last_error, self.last_result = {}, {}
         try:
             url = f"{self.api_url}/api/v1/challenges/{challenge_id}/submit"
             
@@ -243,6 +376,8 @@ class SolutionSubmitter:
             }
             if replaces:
                 data['replaces'] = replaces
+            if payment:
+                data['payment'] = payment
             
             # Prepare file
             files = {
@@ -260,13 +395,18 @@ class SolutionSubmitter:
             
             if response.status_code == 200:
                 result = response.json()
+                self.last_result = result
                 logger.info(f"Solution submitted successfully!")
                 logger.info(f"Submission ID: {result.get('submission_id')}")
                 logger.info(f"Status: {result.get('status')}")
                 return True
             paused = self._paused_message(response)
+            err = self._remember_error(response)
             if paused:
                 logger.error(f"Submissions are paused by the subnet: {paused}. Try again later.")
+                return False
+            if err["code"]:
+                logger.error(f"The server refused the submission ({err['code']}): {err['message']}")
                 return False
             logger.error(f"Failed to submit solution: {response.status_code}")
             logger.error(f"Error: {response.text}")
@@ -274,6 +414,7 @@ class SolutionSubmitter:
                 
         except Exception as e:
             logger.error(f"Error submitting solution: {e}")
+            self.last_error = {"status": None, "code": "no_answer", "message": str(e), "retry_after": 0}
             return False
     
     def check_submission_status(self, challenge_id: str, submission_id: str) -> Optional[Dict]:
@@ -497,6 +638,11 @@ class MinerCLI:
             
             if 'winner_baseline_score' in challenge_info:
                 logger.info(f"🏆 Winner Baseline Score: {challenge_info['winner_baseline_score']}")
+
+            fee = challenge_info.get('submission_fee') or {}
+            if fee.get('enabled'):
+                logger.info(f"💰 Submission fee: {fee.get('amount_tao')} TAO per submission "
+                            f"(details: miner_cli.py fee)")
         
         logger.info("")
         
@@ -736,14 +882,135 @@ class MinerCLI:
         out = self.submitter.withdraw_submission(challenge_id, submission_id)
         if not out:
             sys.exit(1)
-        logger.info(f"✅ Withdrawn. Submissions left: {out.get('remaining_submissions')}, "
+        left = out.get('remaining_submissions')
+        logger.info(f"✅ Withdrawn. Submissions left: {'no limit' if isinstance(left, int) and left > 100000 else left}, "
                     f"withdrawals left this challenge: {out.get('withdrawals_left')}")
+        if out.get('fee_credit'):
+            logger.info(f"💰 Your submission fee came back as a credit (it pays for your next submission; "
+                        f"expires {str(out['fee_credit'].get('expires_at'))[:10]}).")
         logger.info("=" * 80)
+
+    # ------------------------------------------------------------------ submission fee
+
+    def show_fee(self, challenge_id: Optional[str] = None):
+        """The subnet's submission fee, your credits and the payments made from this machine."""
+        logger.info("=" * 80)
+        logger.info("Submission Fee")
+        logger.info("=" * 80)
+        if not challenge_id:
+            challenge = self.get_active_challenge()
+            if not challenge:
+                logger.error("No active challenge found")
+                return
+            challenge_id = challenge['challenge_id']
+        fee = self.submitter.fee_info(challenge_id)
+        if not fee.get('enabled'):
+            logger.info("This subnet charges no submission fee right now.")
+        else:
+            cap = fee.get('max_submissions_per_hotkey')
+            logger.info(f"Fee:        {fee.get('amount_tao')} TAO per submission (not refunded; a replacement is free)")
+            logger.info(f"Pay to:     {fee.get('address')}  (network: {fee.get('network')})")
+            logger.info(f"Pay from:   {fee.get('pay_from')}")
+            logger.info(f"Use within: {fee.get('max_age_hours')} hours of paying")
+            logger.info(f"Limit:      {'%s submissions per hotkey' % cap if cap else 'no cap on submissions'}"
+                        f"{', one design at a time' if fee.get('one_at_a_time') else ''}")
+            logger.info(f"Credits:    {fee.get('credits_available', 0)} (a credit pays for one submission)")
+            logger.info("")
+            logger.info("`miner_cli.py submit <zip>` pays from your coldkey and submits. Paid from somewhere else?")
+            logger.info("  miner_cli.py submit <zip> --payment <block number>-<extrinsic index>")
+        rows = FeePayments().all()
+        mine = [r for r in rows if r.get('hotkey') == self.submitter.miner_hotkey]
+        if mine:
+            logger.info("")
+            logger.info(f"Payments made from this machine ({FEE_STORE}):")
+            for r in mine[-20:]:
+                logger.info(f"  {r.get('reference'):<14} {r.get('amount_tao')} TAO  {r.get('network'):<7} "
+                            f"{(r.get('paid_at') or '')[:19]}  {r.get('status')}"
+                            f"{'  ' + r['note'] if r.get('note') else ''}")
+        logger.info("=" * 80)
+
+    def settle_fee(self, fee: Dict, payment: Optional[str], yes: bool) -> Optional[str]:
+        """What pays for this submission: the reference to send with it, or None for one of your credits.
+        Order: --payment, a credit, a payment saved from an upload that failed, a new payment (asks first)."""
+        amount, address, network = fee.get('amount_tao'), fee.get('address'), fee.get('network') or 'finney'
+        logger.info(f"Submission fee: {amount} TAO to {address} ({network})")
+        if payment:
+            logger.info(f"Using the payment you gave: {payment}")
+            return payment
+        credits = int(fee.get('credits_available') or 0)
+        if credits > 0:
+            logger.info(f"Using one of your {credits} credit(s): nothing to pay.")
+            return None
+        store = FeePayments()
+        saved = store.unused(network, self.submitter.miner_hotkey, address, int(fee.get('amount_rao') or 0),
+                             float(fee.get('max_age_hours') or 72))
+        if saved:
+            logger.info(f"Using your payment {saved[0]['reference']} from {saved[0]['paid_at'][:19]} "
+                        f"(it has not paid for a submission yet): nothing new to pay.")
+            return saved[0]['reference']
+        if float(amount) > MAX_FEE_TAO:
+            logger.error(f"The server asks {amount} TAO, more than this CLI pays for one submission "
+                         f"({MAX_FEE_TAO:g} TAO). If that is right, set MAX_SUBMISSION_FEE_TAO higher.")
+            sys.exit(1)
+        coldkey = self.submitter.wallet.coldkeypub.ss58_address
+        logger.info(f"About to send {amount} TAO from your coldkey {coldkey} to {address} on '{network}'.")
+        logger.info("The fee is not refunded. (Paying from another machine? Send it yourself and use --payment.)")
+        if not yes:
+            if not sys.stdin.isatty():
+                logger.error("Not paying without confirmation: run again with --yes, or pay yourself and use --payment.")
+                sys.exit(1)
+            if input(f"Send {amount} TAO now? [y/N] ").strip().lower() not in ("y", "yes"):
+                logger.info("Not paid, nothing submitted.")
+                sys.exit(1)
+        logger.info("Sending the transfer and waiting for the block to be finalized (about half a minute)...")
+        try:
+            reference = pay_submission_fee(self.submitter.wallet, fee, chain_endpoint=getattr(self.config, 'chain_endpoint', None))
+        except FeePaymentError as e:
+            logger.error(str(e))
+            sys.exit(1)
+        store.add(reference, network, self.submitter.miner_hotkey, address, amount)
+        logger.info(f"✅ Paid. Payment reference: {reference} (saved in {FEE_STORE})")
+        return reference
+
+    def submit_with_fee(self, challenge_id: str, submission_data: Dict, solution_path: Path, replaces: Optional[str],
+                        payment_ref: Optional[str], network: str) -> bool:
+        """Upload, waiting when the server has not seen the payment's block as finalized yet (or can't read
+        the chain for a moment), and keep the local record of the payment right."""
+        store, waits = FeePayments(), 0
+        while True:
+            ok = self.submitter.submit_solution(challenge_id, submission_data, solution_path,
+                                                replaces=replaces, payment=payment_ref)
+            err = self.submitter.last_error
+            if ok or err.get('code') not in ("not_finalized", "chain_unavailable") or waits >= 8:
+                break
+            waits += 1
+            pause = min(max(int(err.get('retry_after') or 15), 5), 60)
+            logger.info(f"Nothing was used up. Trying again in {pause} s ({waits}/8)...")
+            time.sleep(pause)
+        if not payment_ref:
+            return ok
+        if ok:
+            store.mark(payment_ref, network, "used", (self.submitter.last_result or {}).get('submission_id') or "")
+        elif err.get('code') in FEE_FINAL_REFUSALS:
+            store.mark(payment_ref, network, "used" if err.get('code') == "already_used" else "refused",
+                       err.get('code') or "")
+            if err.get('code') != "already_used":
+                logger.error(f"Your payment {payment_ref} was refused. If you did pay, send this reference and your "
+                             f"hotkey to the subnet team: they can check it on chain and give you a credit.")
+        elif err.get('code') == "no_answer":
+            logger.error(f"The server did not answer, so the submission may or may not have been accepted. Check "
+                         f"`miner_cli.py submissions` before you submit again. Your payment {payment_ref} is "
+                         f"remembered: if it was not used, your next submit uses it.")
+        else:
+            logger.error(f"Your payment {payment_ref} was NOT used up. Submit again and it pays for that "
+                         f"submission (this machine remembers it; from another machine use --payment {payment_ref}).")
+        return ok
 
     def submit_solution(self, solution_file: str, challenge_id: Optional[str] = None, 
                        check_status: bool = False, dry_run: bool = False, replace: bool = False,
-                       replaces: Optional[str] = None):
-        """Submit a solution file. replace=True: replace a queued submission (replaces, or our only queued one)"""
+                       replaces: Optional[str] = None, payment: Optional[str] = None, yes: bool = False):
+        """Submit a solution file. replace=True: replace a queued submission (replaces, or our only queued one).
+        payment: reference of a fee transfer you already made; yes: pay the fee without asking"""
         logger.info("=" * 80)
         logger.info("Replace Queued Submission" if replace else "Submit Solution")
         logger.info("=" * 80)
@@ -824,14 +1091,27 @@ class MinerCLI:
         
         logger.info(f"Submission ID: {submission_data['submission_id']}")
         logger.info("")
+
+        # Submission fee (only when the subnet charges one; a replacement is free). The server has already
+        # run its checks (quota, cooldown, window, one design at a time) when it gave us the ID, so we pay
+        # only for an upload it is ready to take.
+        fee = submission_data.get('submission_fee') or {}
+        fee_due = bool(fee.get('enabled')) and not fee.get('free')
+        payment_ref = self.settle_fee(fee, payment, yes) if fee_due else None
+        if fee_due:
+            logger.info("")
         
         # Submit solution
         logger.info("Submitting solution...")
-        success = self.submitter.submit_solution(challenge_id, submission_data, solution_path,
-                                                 replaces=replaces if replace else None)
+        success = self.submit_with_fee(challenge_id, submission_data, solution_path,
+                                       replaces if replace else None, payment_ref, fee.get('network') or 'finney')
         
         if success:
             logger.info("✅ Solution submitted successfully!")
+            paid = (self.submitter.last_result or {}).get('payment')
+            if paid:
+                logger.info(f"Paid with: {'a credit' if paid.get('kind') == 'credit' else 'payment ' + str(paid.get('reference'))}"
+                            f" (credits left: {paid.get('credits_left', 0)})")
             logger.info("")
             
             # Check status
@@ -859,6 +1139,7 @@ Examples:
   miner_cli.py submissions
   miner_cli.py download
   miner_cli.py submit solution.zip
+  miner_cli.py fee
         """
     )
     
@@ -875,6 +1156,9 @@ Examples:
                         help="Wallet directory (default: MINER_WALLET_DIR from .env, else ~/.bittensor/wallets)")
     common.add_argument("--api_url", type=str, default=os.getenv("CHALLENGE_API_URL", "https://api.chipforge.io"),
                         help="Challenge server API URL (default: CHALLENGE_API_URL or https://api.chipforge.io)")
+    common.add_argument("--chain_endpoint", type=str, default=os.getenv("SUBTENSOR_CHAIN_ENDPOINT") or None,
+                        help="Your own node (ws://...) to pay the submission fee through (default: the public "
+                             "endpoint of the network the server names)")
     # Subcommand copies default to SUPPRESS so they don't overwrite values given before the subcommand
     sub_common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
     for action in common._actions:
@@ -915,6 +1199,15 @@ Examples:
     submit_parser.add_argument('--challenge_id', type=str, help='Challenge ID (default: active challenge)')
     submit_parser.add_argument('--check_status', action='store_true', help='Check status of previous submissions')
     submit_parser.add_argument('--dry_run', action='store_true', help='Validate ZIP but don\'t submit')
+    submit_parser.add_argument('--payment', type=str, default=None,
+                               help='Submission fee: reference of a transfer you already made to the fee wallet, '
+                                    '<block number>-<extrinsic index> (default: pay from your coldkey now)')
+    submit_parser.add_argument('--yes', action='store_true', help='Pay the submission fee without asking')
+
+    # Fee command: the submission fee, your credits, payments made from this machine
+    fee_parser = subparsers.add_parser('fee', parents=[sub_common],
+                                       help='Show the submission fee, your credits and your payments')
+    fee_parser.add_argument('--challenge_id', type=str, help='Challenge ID (default: active challenge)')
 
     # Replace command: a queued submission no validator has picked up yet, keeping its place in the queue
     replace_parser = subparsers.add_parser('replace', parents=[sub_common],
@@ -946,7 +1239,8 @@ Examples:
                 'hotkey': getattr(args, 'wallet.hotkey'),
                 'path': os.path.expanduser(getattr(args, 'wallet.path')),
             })(),
-            'api_url': args.api_url.rstrip('/')
+            'api_url': args.api_url.rstrip('/'),
+            'chain_endpoint': getattr(args, 'chain_endpoint', None),
         })()
         
         # Initialize CLI
@@ -973,8 +1267,12 @@ Examples:
                 solution_file=args.file,
                 challenge_id=getattr(args, 'challenge_id', None),
                 check_status=getattr(args, 'check_status', False),
-                dry_run=getattr(args, 'dry_run', False)
+                dry_run=getattr(args, 'dry_run', False),
+                payment=getattr(args, 'payment', None),
+                yes=getattr(args, 'yes', False)
             )
+        elif args.command == 'fee':
+            cli.show_fee(challenge_id=getattr(args, 'challenge_id', None))
         elif args.command == 'replace':
             cli.submit_solution(
                 solution_file=args.file,

@@ -119,7 +119,8 @@ def test_miner_cli_parser_accepts_documented_invocation(monkeypatch):
     miner_cli.main()
     cfg = captured["config"]
     assert cfg.wallet.name == "w" and cfg.wallet.hotkey == "h" and cfg.api_url == "http://x:1"
-    assert captured["submit"] == {"solution_file": "sol.zip", "challenge_id": None, "check_status": True, "dry_run": False}
+    assert captured["submit"] == {"solution_file": "sol.zip", "challenge_id": None, "check_status": True, "dry_run": False,
+                                   "payment": None, "yes": False}
 
 
 def test_miner_emission_percentage_from_env(monkeypatch, tmp_path):
