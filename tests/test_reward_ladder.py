@@ -108,6 +108,9 @@ def _validator(tmp_path, monkeypatch, sync_state):
     from validator import ChipForgeValidator
     v = ChipForgeValidator.__new__(ChipForgeValidator)
     v.reward_ladder = rl.RewardLadder()
+    from validator_utils.weight_plans import WeightPlans
+    v.weight_plans = WeightPlans()
+    v._epoch, v._epoch_read_at, v._no_plan_logged = None, 0.0, None
     v._last_ladder_target = None
     v._ladder_withheld = None
     v._last_ladder_report = None

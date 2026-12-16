@@ -45,10 +45,23 @@ class WeightTarget:
     # for that record's quest): never paid, whatever quest is current. Per place, not per hotkey:
     # the same hotkey's record of another quest is still paid.
     banned: Tuple[int, ...] = ()
+    # Varying weights (weight_plans.py): the server's plan for this tempo. ((hotkey, share), ...) with shares
+    # of the miners' emission that need not add up to 1 (the rest is burned); overrides `places`.
+    plan_epoch: Optional[int] = None
+    plan: Tuple[Tuple[str, float], ...] = ()
+    burn_split: float = 0.0               # part of the burned weight that goes to the second burn hotkey
+    burn_hotkey_2: Optional[str] = None
 
     @classmethod
     def burn(cls, reason: str = "") -> "WeightTarget":
         return cls(None, reason)
+
+    @classmethod
+    def planned(cls, plan: Dict, burn_hotkey_2: Optional[str], reason: str = "") -> "WeightTarget":
+        """From weight_plans.current(): the server's weights for one tempo."""
+        entries = tuple((e["hotkey"], round(float(e["share"]), 9)) for e in plan.get("entries", []))
+        return cls(None, reason, plan_epoch=int(plan["epoch"]), plan=entries,
+                   burn_split=round(float(plan.get("burn_split", 0.0)), 9), burn_hotkey_2=burn_hotkey_2 or None)
 
     @classmethod
     def winner(cls, hotkey: str, reason: str = "") -> "WeightTarget":
@@ -62,6 +75,9 @@ class WeightTarget:
         return cls(None, reason, held, banned) if held else cls.burn(reason)
 
     def describe(self) -> str:
+        if self.plan_epoch is not None:
+            paid = ", ".join(f"{hk[:8]}... {s * 100:.1f}%" for hk, s in self.plan) or "nobody paid"
+            return f"tempo {self.plan_epoch} plan: {paid}"
         if self.places:
             return "ladder " + ", ".join(f"{hk[:8]}... {s * 100:.1f}%" for hk, s in self.places)
         return f"winner {self.winner_hotkey[:12]}..." if self.winner_hotkey else "burn"
@@ -142,6 +158,8 @@ class WeightManager:
         """Turn a target into (uids, weights, description). Pure: no chain calls."""
         burn = ([BURN_UID], [1.0])
 
+        if target.plan_epoch is not None:
+            return self._build_plan(target, banned_coldkeys, ban_emissions)
         if ban_emissions:
             return (*burn, f"burn (emissions banned by challenge server; {target.reason})")
         if target.places:
@@ -225,6 +243,69 @@ class WeightManager:
                            + (f" ({counts[uid]} places)" if counts[uid] > 1 else "") for uid, hk, s in paid)
         burn = f", burn {100 - self.miner_emission_percentage:g}%" if miner_fraction < 1.0 else ""
         return uids, weights, f"ladder: {places}{burn}{note} ({target.reason})"
+
+    def second_burn_uid(self, hotkey: Optional[str]) -> Tuple[Optional[int], Optional[str]]:
+        """(uid, None) when `hotkey` can take part of the burn, else (None, why not). It must be a neuron of the
+        subnet owner like the burn UID (same coldkey): the chain burns what such a neuron earns. Checked here
+        so that nothing the server sends can turn the burned part into somebody's income."""
+        if not hotkey:
+            return None, "no second burn hotkey"
+        uid = self.get_hotkey_uid(hotkey)
+        if uid is None:
+            return None, f"second burn hotkey {hotkey[:12]}... is not registered"
+        if uid == BURN_UID:
+            return None, "second burn hotkey is the burn UID"
+        owner, coldkey = self._get_coldkey_for_uid(BURN_UID), self._get_coldkey_for_uid(uid)
+        if not owner or not coldkey or owner != coldkey:
+            return None, f"second burn hotkey UID {uid} is not the burn UID's coldkey"
+        return uid, None
+
+    def _build_plan(self, target: WeightTarget, banned_coldkeys: Optional[Set[str]],
+                    ban_emissions: bool) -> Tuple[List[int], List[float], str]:
+        """The server's plan for this tempo: every entry gets its share of the miners' emission, what is left
+        is burned, split between the burn UID and the second burn hotkey. An entry that can't be paid here
+        (unregistered, banned coldkey) is burned, not shared out: the other entries keep the planned weights."""
+        miner_fraction = 0.0 if ban_emissions else self.miner_emission_percentage / 100.0
+        merged: Dict[int, List] = {}
+        skipped = []
+        for hotkey, share in target.plan:
+            uid, why = self._unpayable(hotkey, banned_coldkeys)
+            if uid is None:
+                skipped.append(f"{hotkey[:8]}... {why}")
+                continue
+            weight = miner_fraction * share
+            if weight <= 0.0:
+                continue
+            if uid in merged:
+                merged[uid][1] += weight
+            else:
+                merged[uid] = [hotkey, weight]
+        paid = [(uid, hk, round(w, 6)) for uid, (hk, w) in merged.items() if round(w, 6) > 0]
+        burned = max(0.0, round(1.0 - sum(w for _, _, w in paid), 6))
+        uid_2, why_2 = self.second_burn_uid(target.burn_hotkey_2)
+        burn_2 = round(burned * target.burn_split, 6) if uid_2 is not None else 0.0
+        burn_1 = round(burned - burn_2, 6)
+        uids, weights = [], []
+        for uid, weight in ((BURN_UID, burn_1), (uid_2, burn_2)):
+            if uid is not None and weight > 0:
+                uids.append(uid)
+                weights.append(weight)
+        for uid, _, weight in paid:
+            uids.append(uid)
+            weights.append(weight)
+        if not uids:                                        # nothing above the rounding: burn
+            uids, weights = [BURN_UID], [1.0]
+        places = ", ".join(f"UID {uid} ({hk[:8]}...) {w * 100:.2f}%" for uid, hk, w in paid) or "nobody paid"
+        burn = ""
+        if burned > 0:
+            burn = f", burn {burned * 100:.2f}%"
+            if burn_2 > 0:
+                burn += f" (UID {BURN_UID} {burn_1 * 100:.2f}% + UID {uid_2} {burn_2 * 100:.2f}%)"
+            elif target.burn_hotkey_2 and why_2:
+                burn += f" (all to UID {BURN_UID}: {why_2})"
+        note = f"; burned instead: {', '.join(skipped)}" if skipped else ""
+        banned = "; emissions banned by challenge server" if ban_emissions else ""
+        return uids, weights, f"tempo {target.plan_epoch} plan: {places}{burn}{note}{banned} ({target.reason})"
 
     # ------------------------------------------------------------------
     # Chain

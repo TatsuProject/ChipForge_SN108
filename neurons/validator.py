@@ -31,6 +31,7 @@ from validator_utils import (
 from chipforge.heartbeat import heartbeat_loop
 from validator_utils.weight_manager import WeightTarget
 from validator_utils.reward_ladder import RewardLadder
+from validator_utils.weight_plans import WeightPlans, read_epoch
 from validator_utils.logutil import info_on_change
 from validator_utils.status_reporter import StatusReporter
 from validator_utils.evaluator_manager import EvaluatorManager
@@ -102,20 +103,46 @@ class ChipForgeValidator:
             if not withheld:
                 logger.warning("Challenge server sends no reward_ladder: burning until it does")
             self.reward_ladder.clear()
+        # Varying weights: the server's plan per tempo, only next to the ladder. None sent = the plain ladder.
+        if 'reward_ladder' in state and 'weight_plans' in state:
+            self.weight_plans.update(state['weight_plans'])
+        else:
+            self.weight_plans.clear()
         # Sent outside the challenge too, so an emissions ban applies between quests
         if 'ban_emissions' in state and bool(state['ban_emissions']) != self.state.ban_emissions:
             logger.warning(f"Emissions ban status changed: {self.state.ban_emissions} -> {bool(state['ban_emissions'])}")
             self.state.ban_emissions = bool(state['ban_emissions'])
             self.state.save_state()
 
-    def effective_target(self) -> WeightTarget:
-        """The ladder's places at this moment (burn when there is no ladder)."""
+    async def chain_epoch(self) -> Optional[int]:
+        """The subnet's tempo number on chain, read at most every 30 s and only while the server sends plans."""
+        if not self.weight_plans.active:
+            return None
+        now = time.monotonic()
+        if now - self._epoch_read_at >= 30:
+            epoch = await asyncio.to_thread(read_epoch, self.subtensor, self.config.netuid)
+            if epoch is None and self._epoch is not None and self._epoch_read_at:
+                logger.warning("The subnet's tempo number can't be read from the chain: paying the plain record "
+                               "ladder until it can")
+            self._epoch, self._epoch_read_at = epoch, now
+        return self._epoch
+
+    def effective_target(self, epoch: Optional[int] = None) -> WeightTarget:
+        """The server's plan for the chain's tempo `epoch` when it sent one (varying weights), else the ladder's
+        places at this moment (burn when there is no ladder)."""
         if not self.reward_ladder.active:
             return WeightTarget.burn("no record ladder from the challenge server")
         held = self.reward_ladder.places()
         waiting = self.reward_ladder.in_probation()
         reason = "record ladder" + (f", {waiting} record(s) in probation" if waiting else "")
         target = WeightTarget.ladder(held, reason if held else f"no record being paid ({reason})")
+        plan = self.weight_plans.current(epoch)
+        if plan is not None:
+            target = WeightTarget.planned(plan, self.weight_plans.burn_hotkey_2, "varying weights, " + reason)
+        elif self.weight_plans.active and epoch is not None and self._no_plan_logged != epoch:
+            self._no_plan_logged = epoch
+            logger.warning(f"No weight plan for tempo {epoch} (plans for {min(self.weight_plans.plans)}-"
+                           f"{max(self.weight_plans.plans)}): paying the plain record ladder")
         if target != self._last_ladder_target:
             logger.debug(f"Weight target: {target.describe()} ({target.reason})")
             self._last_ladder_target = target
@@ -155,7 +182,7 @@ class ChipForgeValidator:
     async def _apply_weights(self):
         try:
             self.refresh_reward_ladder()
-            target = self.effective_target()
+            target = self.effective_target(await self.chain_epoch())
             await self.weight_manager.apply(
                 target, self._active_banned_coldkeys(), self.state.ban_emissions
             )
@@ -226,6 +253,11 @@ class ChipForgeValidator:
         )
         # Record ladder from the challenge server (kept on disk): decides the weights
         self.reward_ladder = RewardLadder()
+        # Varying weights: the server's plan per tempo (weight_plans.py); empty = the plain ladder
+        self.weight_plans = WeightPlans()
+        self._epoch: Optional[int] = None
+        self._epoch_read_at = 0.0
+        self._no_plan_logged: Optional[int] = None
         self._last_ladder_target = None
         self._ladder_withheld = None              # the server's reason for sending no reward ladder (logged on change)
         self._last_ladder_report = None

@@ -346,6 +346,22 @@ schedule is kept on disk (`reward_ladder.json` in `CHIPFORGE_DATA_DIR`) and surv
   goes to the other places; with no payable place, or while every record is in probation, everything is
   burned. The challenge server's `ban_emissions` burns everything.
 
+**Varying weights.** When the challenge server has them switched on, `/validator/sync` also carries
+`weight_plans`: for the subnet's current tempo and the next few, what every paid record gets and how the
+burned part is split between the burn UID and a second neuron of the subnet owner. The values differ from
+tempo to tempo and only validators that get the ladder receive them, so a validator that copies weights
+from the chain (one tempo behind, commit-reveal) sets other weights and loses trust. The validator reads
+the tempo number from the chain (`SubnetEpochIndex`) and applies the plan with that number
+(`neurons/validator_utils/weight_plans.py`, kept in `weight_plans.json`); a new tempo means new weights
+on chain within about a minute plus the chain's rate limit. Nothing to configure:
+
+- no plan for the chain's tempo (server has it off, or was unreachable for longer than the plans it sent
+  ahead) = the plain record ladder above;
+- an entry that cannot be paid here (unregistered, banned coldkey) is burned, the others keep their
+  planned weights;
+- the second burn hotkey is used only when its coldkey is the burn UID's, otherwise all of the burn goes
+  to UID 0.
+
 Against a challenge server without the ladder (older version), the validator burns. The miners' share of the weight
 (`MINER_EMISSION_PERCENTAGE`) is the validator's own setting unless the challenge server sets one,
 in which case the server's value is used (the validator logs when it overrides the local value). Which
