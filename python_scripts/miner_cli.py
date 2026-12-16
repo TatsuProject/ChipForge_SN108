@@ -39,13 +39,15 @@ MAX_FEE_TAO = float(os.getenv("MAX_SUBMISSION_FEE_TAO", "1"))
 # Payments made from this machine are remembered here, so a payment whose upload failed is used by the
 # next submit and never paid twice.
 FEE_STORE = Path(os.getenv("CHIPFORGE_HOME", "~/.chipforge")).expanduser() / "fee_payments.json"
-# The server says on which network and to which wallet the fee is paid. The CLI does not take its word for it:
-# without --network it pays only on mainnet and only for the ChipForge mainnet server, and it does not pay a
-# fee wallet other than the one it paid before on that network unless you name it (--fee_address).
+# The fee goes to nobody: you burn it yourself. One call on chain (add_stake_burn) buys the subnet's alpha with
+# the fee and burns it, and the server only checks that you did. The server says on which network and for
+# which subnet. The CLI does not take its word for it: without --network it burns only on mainnet and only for
+# the ChipForge mainnet server, and on mainnet only for ChipForge's subnet unless you name another (--netuid).
 MAINNET_API_URL = "https://api.chipforge.io"
+MAINNET_NETUID = 108
 NETWORK_NAMES = {"finney": "finney", "mainnet": "finney", "main": "finney", "test": "test", "testnet": "test"}
 # Refusals after which the same payment will never be accepted (so it is not offered again)
-FEE_FINAL_REFUSALS = ("already_used", "wrong_sender", "underpaid", "too_old", "no_transfer")
+FEE_FINAL_REFUSALS = ("already_used", "wrong_sender", "underpaid", "too_old", "no_burn")
 
 
 class FeePayments:
@@ -68,10 +70,10 @@ class FeePayments:
         os.chmod(tmp, 0o600)
         tmp.replace(self.path)
 
-    def add(self, reference: str, network: str, hotkey: str, address: str, amount_tao: str) -> None:
+    def add(self, reference: str, network: str, hotkey: str, netuid: int, amount_tao: str) -> None:
         data = self._load()
         data[f"{network}:{reference}"] = {
-            "reference": reference, "network": network, "hotkey": hotkey, "address": address,
+            "reference": reference, "network": network, "hotkey": hotkey, "netuid": int(netuid),
             "amount_tao": str(amount_tao), "paid_at": datetime.now(timezone.utc).isoformat(), "status": "unused"}
         self._save(data)
 
@@ -83,8 +85,8 @@ class FeePayments:
             row["updated_at"] = datetime.now(timezone.utc).isoformat()
             self._save(data)
 
-    def unused(self, network: str, hotkey: str, address: str, amount_rao: int, max_age_hours: float) -> List[Dict]:
-        """Payments not used yet that the server would still accept: same network, hotkey and fee wallet,
+    def unused(self, network: str, hotkey: str, netuid: int, amount_rao: int, max_age_hours: float) -> List[Dict]:
+        """Burns not used yet that the server would still accept: same network, hotkey and subnet,
         at least the fee, young enough. Oldest first."""
         out = []
         for row in self._load().values():
@@ -94,42 +96,42 @@ class FeePayments:
             except (KeyError, TypeError, ValueError):
                 continue
             if (row.get("status") == "unused" and row.get("network") == network and row.get("hotkey") == hotkey
-                    and row.get("address") == address and paid_rao >= int(amount_rao) and age_h < float(max_age_hours)):
+                    and row.get("netuid") == int(netuid) and paid_rao >= int(amount_rao) and age_h < float(max_age_hours)):
                 out.append(row)
         return sorted(out, key=lambda r: r["paid_at"])
 
     def all(self) -> List[Dict]:
         return sorted(self._load().values(), key=lambda r: r.get("paid_at", ""))
 
-    def last_address(self, network: str) -> Optional[str]:
-        """The fee wallet of the newest payment made on this network from this machine."""
-        rows = [r for r in self.all() if r.get("network") == network and r.get("address")]
-        return rows[-1]["address"] if rows else None
-
-
 class FeePaymentError(Exception):
     """The fee could not be paid, or was paid but its reference could not be read (the message says which)."""
 
 
-def pay_submission_fee(wallet, fee: Dict, chain_endpoint: Optional[str] = None, network: Optional[str] = None) -> str:
-    """Send the submission fee from the wallet's coldkey to the subnet's fee wallet and wait until the
-    block is finalized. Returns the payment reference "<block number>-<extrinsic index>".
-    network: the network the caller checked (settle_fee); the server's word alone is not used."""
+def pay_submission_fee(wallet, fee: Dict, chain_endpoint: Optional[str] = None, network: Optional[str] = None,
+                       netuid: Optional[int] = None) -> str:
+    """Burn the submission fee: one call (add_stake_burn) from the wallet's coldkey buys the subnet's alpha
+    with the fee and burns it in the same step; nobody receives anything. Waits until the block is finalized.
+    Returns the payment reference "<block number>-<extrinsic index>".
+    network, netuid: what the caller checked (settle_fee); the server's word alone is not used."""
     amount = bt.Balance.from_rao(int(fee["amount_rao"]))
+    subnet = int(netuid if netuid is not None else fee["netuid"])
     subtensor = bt.Subtensor(network=chain_endpoint or network or fee.get("network") or "finney")
     try:
-        response = subtensor.transfer(wallet=wallet, destination_ss58=fee["address"], amount=amount,
-                                      wait_for_inclusion=True, wait_for_finalization=True)
+        if not hasattr(subtensor, "add_stake_burn"):
+            raise FeePaymentError("This bittensor version can't burn the fee (no add_stake_burn). Nothing was paid: "
+                                  "update it with `pip install -r requirements-lock.txt` and try again.")
+        response = subtensor.add_stake_burn(wallet=wallet, netuid=subnet, hotkey_ss58=wallet.hotkey.ss58_address,
+                                            amount=amount, wait_for_inclusion=True, wait_for_finalization=True)
         if not response.success:
-            raise FeePaymentError(f"The transfer was not made: {response.message}")
+            raise FeePaymentError(f"The fee was not burned, nothing was paid: {response.message}")
         receipt = response.extrinsic_receipt
         try:
             return receipt.get_extrinsic_identifier()
         except Exception as e:
             raise FeePaymentError(
-                f"The transfer WAS made (block hash {getattr(receipt, 'block_hash', '?')}, extrinsic hash "
+                f"The fee WAS burned (block hash {getattr(receipt, 'block_hash', '?')}, extrinsic hash "
                 f"{getattr(receipt, 'extrinsic_hash', '?')}) but its reference could not be read ({e}). Do not pay "
-                f"again: look the transfer up in an explorer and submit with --payment <block>-<extrinsic index>.")
+                f"again: look the call up in an explorer and submit with --payment <block>-<extrinsic index>.")
     finally:
         try:
             subtensor.close()
@@ -339,7 +341,7 @@ class SolutionSubmitter:
     def submit_solution(self, challenge_id: str, submission_data: Dict, solution_zip_path: Path,
                         replaces: Optional[str] = None, payment: Optional[str] = None) -> bool:
         """Submit solution to challenge server (replaces: a queued submission of ours it replaces;
-        payment: reference of the submission-fee transfer, when the subnet charges a fee)"""
+        payment: reference of the submission-fee burn, when the subnet charges a fee)"""
         self.last_error, self.last_result = {}, {}
         try:
             url = f"{self.api_url}/api/v1/challenges/{challenge_id}/submit"
@@ -920,14 +922,19 @@ class MinerCLI:
         else:
             cap = fee.get('max_submissions_per_hotkey')
             logger.info(f"Fee:        {fee.get('amount_tao')} TAO per submission (not refunded; a replacement is free)")
-            logger.info(f"Pay to:     {fee.get('address')}  (network: {fee.get('network')})")
+            logger.info(f"Paid how:   you burn it: the fee buys subnet {fee.get('netuid')} alpha and burns it "
+                        f"(network: {fee.get('network')}). Nobody receives it")
+            burned = fee.get('burned') or {}
+            if burned:
+                logger.info(f"Burned:     {burned.get('tao')} TAO so far by all miners ({burned.get('alpha')} alpha, "
+                            f"{burned.get('submissions')} submissions)")
             logger.info(f"Pay from:   {fee.get('pay_from')}")
             logger.info(f"Use within: {fee.get('max_age_hours')} hours of paying")
             logger.info(f"Limit:      {'%s submissions per hotkey' % cap if cap else 'no cap on submissions'}"
                         f"{', one design at a time' if fee.get('one_at_a_time') else ''}")
             logger.info(f"Credits:    {fee.get('credits_available', 0)} (a credit pays for one submission)")
             logger.info("")
-            logger.info("`miner_cli.py submit <zip>` pays from your coldkey and submits. Paid from somewhere else?")
+            logger.info("`miner_cli.py submit <zip>` burns it from your coldkey and submits. Burned it yourself?")
             logger.info("  miner_cli.py submit <zip> --payment <block number>-<extrinsic index>")
         rows = FeePayments().all()
         mine = [r for r in rows if r.get('hotkey') == self.submitter.miner_hotkey]
@@ -940,10 +947,10 @@ class MinerCLI:
                             f"{'  ' + r['note'] if r.get('note') else ''}")
         logger.info("=" * 80)
 
-    def check_where_the_fee_goes(self, store: "FeePayments", network: str, address: str) -> None:
-        """Before any TAO is sent: the network and the fee wallet the server names must be the ones you mean.
-        Exits (nothing paid) when they are not. A server set up wrongly, or one that was taken over, must not
-        make this CLI pay real TAO on another network or to another wallet."""
+    def check_where_the_fee_goes(self, network: str, netuid) -> int:
+        """Before any TAO is spent: the network and the subnet the server names must be the ones you mean.
+        Returns the subnet to burn for; exits (nothing paid) when something is off. A server set up wrongly,
+        or one that was taken over, must not make this CLI spend real TAO on another network or subnet."""
         api_url = (getattr(self.config, 'api_url', '') or '').rstrip('/')
         asked = (getattr(self.config, 'network', None) or '').strip().lower()
         if asked and asked not in NETWORK_NAMES:
@@ -961,23 +968,27 @@ class MinerCLI:
                          + ("" if asked else f" (the default for {MAINNET_API_URL})")
                          + ". Not paying: check --api_url and --network. Nothing was paid.")
             sys.exit(1)
-        if not address or not isinstance(address, str):
-            logger.error("The server names no fee wallet. Nothing was paid.")
+        try:
+            subnet = int(netuid)
+            if isinstance(netuid, bool) or subnet < 1 or subnet > 65535:
+                raise ValueError
+        except (TypeError, ValueError):
+            logger.error(f"The server names no subnet to burn the fee for ({netuid!r}). Nothing was paid.")
             sys.exit(1)
-        named = (getattr(self.config, 'fee_address', None) or '').strip()
-        known = named or store.last_address(network)
-        if known and known != address:
-            logger.error(f"The server now names another fee wallet: {address} (" +
-                         ("you gave" if named else "your last payment on this network went to") + f" {known}). "
-                         f"Not paying. If the subnet team announced the new wallet, run again with "
-                         f"--fee_address {address}. Nothing was paid.")
+        named = getattr(self.config, 'netuid', None)
+        expected = int(named) if named is not None else (MAINNET_NETUID if mine == "finney" else None)
+        if expected is not None and subnet != expected:
+            logger.error(f"The server asks you to burn the fee for subnet {subnet}, not subnet {expected}"
+                         + ("" if named is not None else " (ChipForge on mainnet)")
+                         + f". Not paying. If that is right, run again with --netuid {subnet}. Nothing was paid.")
             sys.exit(1)
+        return subnet
 
     def settle_fee(self, fee: Dict, payment: Optional[str], yes: bool) -> Optional[str]:
         """What pays for this submission: the reference to send with it, or None for one of your credits.
-        Order: --payment, a credit, a payment saved from an upload that failed, a new payment (asks first)."""
-        amount, address, network = fee.get('amount_tao'), fee.get('address'), fee.get('network') or 'finney'
-        logger.info(f"Submission fee: {amount} TAO to {address} ({network})")
+        Order: --payment, a credit, a burn saved from an upload that failed, a new burn (asks first)."""
+        amount, netuid, network = fee.get('amount_tao'), fee.get('netuid'), fee.get('network') or 'finney'
+        logger.info(f"Submission fee: {amount} TAO, burned for subnet {netuid} ({network})")
         if payment:
             logger.info(f"Using the payment you gave: {payment}")
             return payment
@@ -985,37 +996,43 @@ class MinerCLI:
         if credits > 0:
             logger.info(f"Using one of your {credits} credit(s): nothing to pay.")
             return None
+        if fee.get('method') != 'burn':
+            logger.error("This server asks for the fee in a way this CLI does not know (it only burns it). "
+                         "Update the CLI. Nothing was paid.")
+            sys.exit(1)
+        subnet = self.check_where_the_fee_goes(network, netuid)
         store = FeePayments()
-        saved = store.unused(network, self.submitter.miner_hotkey, address, int(fee.get('amount_rao') or 0),
+        saved = store.unused(network, self.submitter.miner_hotkey, subnet, int(fee.get('amount_rao') or 0),
                              float(fee.get('max_age_hours') or 72))
         if saved:
-            logger.info(f"Using your payment {saved[0]['reference']} from {saved[0]['paid_at'][:19]} "
+            logger.info(f"Using your burn {saved[0]['reference']} from {saved[0]['paid_at'][:19]} "
                         f"(it has not paid for a submission yet): nothing new to pay.")
             return saved[0]['reference']
         if float(amount) > MAX_FEE_TAO:
             logger.error(f"The server asks {amount} TAO, more than this CLI pays for one submission "
                          f"({MAX_FEE_TAO:g} TAO). If that is right, set MAX_SUBMISSION_FEE_TAO higher.")
             sys.exit(1)
-        self.check_where_the_fee_goes(store, network, address)
         coldkey = self.submitter.wallet.coldkeypub.ss58_address
-        logger.info(f"About to send {amount} TAO from your coldkey {coldkey} to {address} on '{network}'.")
-        logger.info("The fee is not refunded. (Paying from another machine? Send it yourself and use --payment.)")
+        logger.info(f"About to burn {amount} TAO from your coldkey {coldkey} on '{network}': it buys subnet "
+                    f"{subnet} alpha and burns it in one step. Nobody receives it.")
+        logger.info("A burn can't be undone or refunded. (Paying from another machine? Make the add_stake_burn "
+                    "call yourself and use --payment.)")
         if not yes:
             if not sys.stdin.isatty():
-                logger.error("Not paying without confirmation: run again with --yes, or pay yourself and use --payment.")
+                logger.error("Not paying without confirmation: run again with --yes, or burn it yourself and use --payment.")
                 sys.exit(1)
-            if input(f"Send {amount} TAO now? [y/N] ").strip().lower() not in ("y", "yes"):
+            if input(f"Burn {amount} TAO now? [y/N] ").strip().lower() not in ("y", "yes"):
                 logger.info("Not paid, nothing submitted.")
                 sys.exit(1)
-        logger.info("Sending the transfer and waiting for the block to be finalized (about half a minute)...")
+        logger.info("Sending the burn and waiting for the block to be finalized (about half a minute)...")
         try:
-            reference = pay_submission_fee(self.submitter.wallet, fee, network=network,
+            reference = pay_submission_fee(self.submitter.wallet, fee, network=network, netuid=subnet,
                                            chain_endpoint=getattr(self.config, 'chain_endpoint', None))
         except FeePaymentError as e:
             logger.error(str(e))
             sys.exit(1)
-        store.add(reference, network, self.submitter.miner_hotkey, address, amount)
-        logger.info(f"✅ Paid. Payment reference: {reference} (saved in {FEE_STORE})")
+        store.add(reference, network, self.submitter.miner_hotkey, subnet, amount)
+        logger.info(f"✅ Burned. Payment reference: {reference} (saved in {FEE_STORE})")
         return reference
 
     def submit_with_fee(self, challenge_id: str, submission_data: Dict, solution_path: Path, replaces: Optional[str],
@@ -1056,7 +1073,7 @@ class MinerCLI:
                        check_status: bool = False, dry_run: bool = False, replace: bool = False,
                        replaces: Optional[str] = None, payment: Optional[str] = None, yes: bool = False):
         """Submit a solution file. replace=True: replace a queued submission (replaces, or our only queued one).
-        payment: reference of a fee transfer you already made; yes: pay the fee without asking"""
+        payment: reference of a fee burn you already made; yes: burn the fee without asking"""
         logger.info("=" * 80)
         logger.info("Replace Queued Submission" if replace else "Submit Solution")
         logger.info("=" * 80)
@@ -1206,12 +1223,14 @@ Examples:
                         help="Your own node (ws://...) to pay the submission fee through (default: the public "
                              "endpoint of the network)")
     common.add_argument("--network", type=str, default=os.getenv("SUBMISSION_FEE_NETWORK") or None,
-                        help="Network the submission fee is paid on: finney or test. Default: finney for "
+                        help="Network the submission fee is burned on: finney or test. Default: finney for "
                              f"{MAINNET_API_URL}; for any other server you have to say it. The CLI never pays on "
                              "a network other than this one, whatever the server says")
-    common.add_argument("--fee_address", type=str, default=os.getenv("SUBMISSION_FEE_ADDRESS") or None,
-                        help="The fee wallet you expect. Only needed when the subnet's fee wallet changed: the CLI "
-                             "does not pay a wallet other than the one it paid before")
+    common.add_argument("--netuid", type=int, default=(int(os.environ["SUBMISSION_FEE_NETUID"])
+                                                       if os.getenv("SUBMISSION_FEE_NETUID") else None),
+                        help="The subnet whose alpha the fee buys and burns. Default on mainnet: "
+                             f"{MAINNET_NETUID} (the CLI refuses any other); on the test network: the one the "
+                             "server names")
     # Subcommand copies default to SUPPRESS so they don't overwrite values given before the subcommand
     sub_common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
     for action in common._actions:
@@ -1253,9 +1272,9 @@ Examples:
     submit_parser.add_argument('--check_status', action='store_true', help='Check status of previous submissions')
     submit_parser.add_argument('--dry_run', action='store_true', help='Validate ZIP but don\'t submit')
     submit_parser.add_argument('--payment', type=str, default=None,
-                               help='Submission fee: reference of a transfer you already made to the fee wallet, '
-                                    '<block number>-<extrinsic index> (default: pay from your coldkey now)')
-    submit_parser.add_argument('--yes', action='store_true', help='Pay the submission fee without asking')
+                               help='Submission fee: reference of a burn (add_stake_burn) you already made, '
+                                    '<block number>-<extrinsic index> (default: burn from your coldkey now)')
+    submit_parser.add_argument('--yes', action='store_true', help='Burn the submission fee without asking')
 
     # Fee command: the submission fee, your credits, payments made from this machine
     fee_parser = subparsers.add_parser('fee', parents=[sub_common],
@@ -1295,7 +1314,7 @@ Examples:
             'api_url': args.api_url.rstrip('/'),
             'chain_endpoint': getattr(args, 'chain_endpoint', None),
             'network': getattr(args, 'network', None),
-            'fee_address': getattr(args, 'fee_address', None),
+            'netuid': getattr(args, 'netuid', None),
         })()
         
         # Initialize CLI
