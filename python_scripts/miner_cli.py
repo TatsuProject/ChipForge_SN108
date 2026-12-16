@@ -39,6 +39,11 @@ MAX_FEE_TAO = float(os.getenv("MAX_SUBMISSION_FEE_TAO", "1"))
 # Payments made from this machine are remembered here, so a payment whose upload failed is used by the
 # next submit and never paid twice.
 FEE_STORE = Path(os.getenv("CHIPFORGE_HOME", "~/.chipforge")).expanduser() / "fee_payments.json"
+# The server says on which network and to which wallet the fee is paid. The CLI does not take its word for it:
+# without --network it pays only on mainnet and only for the ChipForge mainnet server, and it does not pay a
+# fee wallet other than the one it paid before on that network unless you name it (--fee_address).
+MAINNET_API_URL = "https://api.chipforge.io"
+NETWORK_NAMES = {"finney": "finney", "mainnet": "finney", "main": "finney", "test": "test", "testnet": "test"}
 # Refusals after which the same payment will never be accepted (so it is not offered again)
 FEE_FINAL_REFUSALS = ("already_used", "wrong_sender", "underpaid", "too_old", "no_transfer")
 
@@ -96,16 +101,22 @@ class FeePayments:
     def all(self) -> List[Dict]:
         return sorted(self._load().values(), key=lambda r: r.get("paid_at", ""))
 
+    def last_address(self, network: str) -> Optional[str]:
+        """The fee wallet of the newest payment made on this network from this machine."""
+        rows = [r for r in self.all() if r.get("network") == network and r.get("address")]
+        return rows[-1]["address"] if rows else None
+
 
 class FeePaymentError(Exception):
     """The fee could not be paid, or was paid but its reference could not be read (the message says which)."""
 
 
-def pay_submission_fee(wallet, fee: Dict, chain_endpoint: Optional[str] = None) -> str:
+def pay_submission_fee(wallet, fee: Dict, chain_endpoint: Optional[str] = None, network: Optional[str] = None) -> str:
     """Send the submission fee from the wallet's coldkey to the subnet's fee wallet and wait until the
-    block is finalized. Returns the payment reference "<block number>-<extrinsic index>"."""
+    block is finalized. Returns the payment reference "<block number>-<extrinsic index>".
+    network: the network the caller checked (settle_fee); the server's word alone is not used."""
     amount = bt.Balance.from_rao(int(fee["amount_rao"]))
-    subtensor = bt.Subtensor(network=chain_endpoint or fee.get("network") or "finney")
+    subtensor = bt.Subtensor(network=chain_endpoint or network or fee.get("network") or "finney")
     try:
         response = subtensor.transfer(wallet=wallet, destination_ss58=fee["address"], amount=amount,
                                       wait_for_inclusion=True, wait_for_finalization=True)
@@ -929,6 +940,39 @@ class MinerCLI:
                             f"{'  ' + r['note'] if r.get('note') else ''}")
         logger.info("=" * 80)
 
+    def check_where_the_fee_goes(self, store: "FeePayments", network: str, address: str) -> None:
+        """Before any TAO is sent: the network and the fee wallet the server names must be the ones you mean.
+        Exits (nothing paid) when they are not. A server set up wrongly, or one that was taken over, must not
+        make this CLI pay real TAO on another network or to another wallet."""
+        api_url = (getattr(self.config, 'api_url', '') or '').rstrip('/')
+        asked = (getattr(self.config, 'network', None) or '').strip().lower()
+        if asked and asked not in NETWORK_NAMES:
+            logger.error(f"--network {asked}: not a network this CLI pays on (finney or test). Nothing was paid.")
+            sys.exit(1)
+        mine = NETWORK_NAMES.get(asked) or ("finney" if api_url == MAINNET_API_URL else None)
+        theirs = NETWORK_NAMES.get(str(network).strip().lower())
+        if mine is None:
+            logger.error(f"{api_url} is not the ChipForge mainnet server, and it says the fee is paid on "
+                         f"'{network}'. Say which network you mean to pay on: --network test (or --network "
+                         f"finney for real TAO). Nothing was paid.")
+            sys.exit(1)
+        if theirs != mine:
+            logger.error(f"The server says the fee is paid on '{network}', but you are paying on '{mine}'"
+                         + ("" if asked else f" (the default for {MAINNET_API_URL})")
+                         + ". Not paying: check --api_url and --network. Nothing was paid.")
+            sys.exit(1)
+        if not address or not isinstance(address, str):
+            logger.error("The server names no fee wallet. Nothing was paid.")
+            sys.exit(1)
+        named = (getattr(self.config, 'fee_address', None) or '').strip()
+        known = named or store.last_address(network)
+        if known and known != address:
+            logger.error(f"The server now names another fee wallet: {address} (" +
+                         ("you gave" if named else "your last payment on this network went to") + f" {known}). "
+                         f"Not paying. If the subnet team announced the new wallet, run again with "
+                         f"--fee_address {address}. Nothing was paid.")
+            sys.exit(1)
+
     def settle_fee(self, fee: Dict, payment: Optional[str], yes: bool) -> Optional[str]:
         """What pays for this submission: the reference to send with it, or None for one of your credits.
         Order: --payment, a credit, a payment saved from an upload that failed, a new payment (asks first)."""
@@ -952,6 +996,7 @@ class MinerCLI:
             logger.error(f"The server asks {amount} TAO, more than this CLI pays for one submission "
                          f"({MAX_FEE_TAO:g} TAO). If that is right, set MAX_SUBMISSION_FEE_TAO higher.")
             sys.exit(1)
+        self.check_where_the_fee_goes(store, network, address)
         coldkey = self.submitter.wallet.coldkeypub.ss58_address
         logger.info(f"About to send {amount} TAO from your coldkey {coldkey} to {address} on '{network}'.")
         logger.info("The fee is not refunded. (Paying from another machine? Send it yourself and use --payment.)")
@@ -964,7 +1009,8 @@ class MinerCLI:
                 sys.exit(1)
         logger.info("Sending the transfer and waiting for the block to be finalized (about half a minute)...")
         try:
-            reference = pay_submission_fee(self.submitter.wallet, fee, chain_endpoint=getattr(self.config, 'chain_endpoint', None))
+            reference = pay_submission_fee(self.submitter.wallet, fee, network=network,
+                                           chain_endpoint=getattr(self.config, 'chain_endpoint', None))
         except FeePaymentError as e:
             logger.error(str(e))
             sys.exit(1)
@@ -981,7 +1027,7 @@ class MinerCLI:
             ok = self.submitter.submit_solution(challenge_id, submission_data, solution_path,
                                                 replaces=replaces, payment=payment_ref)
             err = self.submitter.last_error
-            if ok or err.get('code') not in ("not_finalized", "chain_unavailable") or waits >= 8:
+            if ok or err.get('code') not in ("not_finalized", "chain_unavailable", "busy") or waits >= 8:
                 break
             waits += 1
             pause = min(max(int(err.get('retry_after') or 15), 5), 60)
@@ -1158,7 +1204,14 @@ Examples:
                         help="Challenge server API URL (default: CHALLENGE_API_URL or https://api.chipforge.io)")
     common.add_argument("--chain_endpoint", type=str, default=os.getenv("SUBTENSOR_CHAIN_ENDPOINT") or None,
                         help="Your own node (ws://...) to pay the submission fee through (default: the public "
-                             "endpoint of the network the server names)")
+                             "endpoint of the network)")
+    common.add_argument("--network", type=str, default=os.getenv("SUBMISSION_FEE_NETWORK") or None,
+                        help="Network the submission fee is paid on: finney or test. Default: finney for "
+                             f"{MAINNET_API_URL}; for any other server you have to say it. The CLI never pays on "
+                             "a network other than this one, whatever the server says")
+    common.add_argument("--fee_address", type=str, default=os.getenv("SUBMISSION_FEE_ADDRESS") or None,
+                        help="The fee wallet you expect. Only needed when the subnet's fee wallet changed: the CLI "
+                             "does not pay a wallet other than the one it paid before")
     # Subcommand copies default to SUPPRESS so they don't overwrite values given before the subcommand
     sub_common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
     for action in common._actions:
@@ -1241,6 +1294,8 @@ Examples:
             })(),
             'api_url': args.api_url.rstrip('/'),
             'chain_endpoint': getattr(args, 'chain_endpoint', None),
+            'network': getattr(args, 'network', None),
+            'fee_address': getattr(args, 'fee_address', None),
         })()
         
         # Initialize CLI

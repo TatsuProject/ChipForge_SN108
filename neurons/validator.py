@@ -103,10 +103,19 @@ class ChipForgeValidator:
             if not withheld:
                 logger.warning("Challenge server sends no reward_ladder: burning until it does")
             self.reward_ladder.clear()
-        # Varying weights: the server's plan per tempo, only next to the ladder. None sent = the plain ladder.
+        # Varying weights: the server's plan per tempo, only next to the ladder. Left out = switched off (the
+        # plain ladder). null = on, but the server can't make plans right now (it can't read the chain): the
+        # plans it sent before stay, they cover the next tempos.
         if 'reward_ladder' in state and 'weight_plans' in state:
-            self.weight_plans.update(state['weight_plans'])
+            if state['weight_plans'] is None:
+                if not self._plans_paused:
+                    logger.warning("Challenge server can't make weight plans right now: keeping the ones it sent")
+                self._plans_paused = True
+            else:
+                self._plans_paused = False
+                self.weight_plans.update(state['weight_plans'])
         else:
+            self._plans_paused = False
             self.weight_plans.clear()
         # Sent outside the challenge too, so an emissions ban applies between quests
         if 'ban_emissions' in state and bool(state['ban_emissions']) != self.state.ban_emissions:
@@ -258,6 +267,7 @@ class ChipForgeValidator:
         self._epoch: Optional[int] = None
         self._epoch_read_at = 0.0
         self._no_plan_logged: Optional[int] = None
+        self._plans_paused = False                # the server sent weight_plans: null (logged on change)
         self._last_ladder_target = None
         self._ladder_withheld = None              # the server's reason for sending no reward ladder (logged on change)
         self._last_ladder_report = None

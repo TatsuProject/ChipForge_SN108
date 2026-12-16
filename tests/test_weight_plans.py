@@ -190,7 +190,7 @@ def validator(tmp_path, monkeypatch, sync_state, epoch=10):
     v = ChipForgeValidator.__new__(ChipForgeValidator)
     v.reward_ladder = rl.RewardLadder()
     v.weight_plans = wp.WeightPlans()
-    v._epoch, v._epoch_read_at, v._no_plan_logged = None, 0.0, None
+    v._epoch, v._epoch_read_at, v._no_plan_logged, v._plans_paused = None, 0.0, None, False
     v._last_ladder_target = v._ladder_withheld = v._last_ladder_report = None
     v.weight_manager, _ = manager()
     v.banned_coldkeys = SimpleNamespace(get_active_ban_set=lambda challenge_id: set())
@@ -257,3 +257,37 @@ def test_plans_are_followed_while_the_server_is_unreachable(tmp_path, monkeypatc
     weights(v)
     restarted = validator(tmp_path, monkeypatch, None, epoch=13)                    # server not reached yet
     assert weights(restarted) == {2: 0.53, 3: 0.47}
+
+
+# --- pen test, December 2026 -------------------------------------------------------------------------------
+
+def test_a_burn_uid_named_as_a_paid_entry_is_burned_and_never_twice_in_the_weights():
+    wm, _ = manager()
+    uids, weights_, description = wm.build(target([("hk_owner_2", 0.3), ("hk_a", 0.5)], split=0.5))
+    assert len(uids) == len(set(uids)) and sum(weights_) == pytest.approx(1.0)
+    assert dict(zip(uids, weights_)) == {0: 0.25, 4: 0.25, 2: 0.5} and "second burn UID" in description
+    uids, weights_, _ = wm.build(target([("hk_owner", 0.4), ("hk_owner_2", 0.6)], split=1.0))
+    assert dict(zip(uids, weights_)) == {4: 1.0}
+    # without a second burn hotkey the owner's other neuron is a neuron like any other
+    assert built(wm, target([("hk_owner_2", 0.3), ("hk_a", 0.7)], burn_2=None))[0] == {4: 0.3, 2: 0.7}
+
+
+def test_the_plans_stay_while_the_server_cannot_make_new_ones(tmp_path, monkeypatch, caplog):
+    state = {"reward_ladder": ladder("hk_a", "hk_b"), "weight_plans": payload()}
+    v = validator(tmp_path, monkeypatch, state, epoch=11)
+    assert weights(v) == {2: 0.51, 3: 0.49}
+    state["weight_plans"] = None                              # on, but the server can't read the chain
+    with caplog.at_level("WARNING"):
+        for _ in range(3):
+            assert weights(v) == {2: 0.51, 3: 0.49}
+    assert caplog.text.count("keeping the ones it sent") == 1         # logged on change only
+    v._epoch_read_at = 0.0
+    v.subtensor.query_subtensor.return_value = SimpleNamespace(value=13)
+    assert weights(v) == {2: 0.53, 3: 0.47}                   # the next tempos are covered
+    v._epoch_read_at = 0.0
+    v.subtensor.query_subtensor.return_value = SimpleNamespace(value=14)
+    assert weights(v) == {3: 0.625, 2: 0.375}                 # past the last plan: the plain ladder
+    del state["weight_plans"]                                 # switched off: the plans go
+    v._epoch_read_at = 0.0
+    v.subtensor.query_subtensor.return_value = SimpleNamespace(value=12)
+    assert weights(v) == {3: 0.625, 2: 0.375} and not v.weight_plans.active

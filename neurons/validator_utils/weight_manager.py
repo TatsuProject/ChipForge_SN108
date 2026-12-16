@@ -268,8 +268,11 @@ class WeightManager:
         miner_fraction = 0.0 if ban_emissions else self.miner_emission_percentage / 100.0
         merged: Dict[int, List] = {}
         skipped = []
+        uid_2, why_2 = self.second_burn_uid(target.burn_hotkey_2)
         for hotkey, share in target.plan:
             uid, why = self._unpayable(hotkey, banned_coldkeys)
+            if uid is not None and uid == uid_2:            # never twice in one weight set: the chain refuses it
+                uid, why = None, "is the second burn UID"
             if uid is None:
                 skipped.append(f"{hotkey[:8]}... {why}")
                 continue
@@ -282,7 +285,6 @@ class WeightManager:
                 merged[uid] = [hotkey, weight]
         paid = [(uid, hk, round(w, 6)) for uid, (hk, w) in merged.items() if round(w, 6) > 0]
         burned = max(0.0, round(1.0 - sum(w for _, _, w in paid), 6))
-        uid_2, why_2 = self.second_burn_uid(target.burn_hotkey_2)
         burn_2 = round(burned * target.burn_split, 6) if uid_2 is not None else 0.0
         burn_1 = round(burned - burn_2, 6)
         uids, weights = [], []

@@ -21,11 +21,13 @@ def cli(temp_wallet, monkeypatch, tmp_path):
     monkeypatch.setattr(bt, "Wallet", lambda config=None, **kw: temp_wallet)
     monkeypatch.setattr(miner_cli, "FEE_STORE", tmp_path / "home" / "fee_payments.json")
     monkeypatch.setattr(miner_cli.time, "sleep", lambda s: None)
-    c = miner_cli.MinerCLI(SimpleNamespace(api_url="http://localhost:1", chain_endpoint=None))
+    c = miner_cli.MinerCLI(SimpleNamespace(api_url="http://localhost:1", chain_endpoint=None, network="test",
+                                              fee_address=None))
     c.paid = []
 
-    def pay(wallet, fee, chain_endpoint=None):
+    def pay(wallet, fee, chain_endpoint=None, network=None):
         c.paid.append(fee["amount_tao"])
+        c.paid_on = network
         return f"90000{len(c.paid)}-4"
 
     monkeypatch.setattr(miner_cli, "pay_submission_fee", pay)
@@ -192,3 +194,48 @@ def test_parser_takes_payment_and_yes(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["miner_cli.py", "--chain_endpoint", "ws://n:9944", "fee"])
     miner_cli.main()
     assert captured["fee"] == {"challenge_id": None} and captured["config"].chain_endpoint == "ws://n:9944"
+
+
+# --- pen test, December 2026: the server's word on network and wallet is checked ---------------------------
+
+OTHER_WALLET = "5FeHkLZG1JJqYTeJ6o9jK5wfubJ7o2SuXuqGBgjVkdke7zMv"
+
+
+def test_a_server_that_names_another_network_is_not_paid(cli):
+    with pytest.raises(SystemExit):                       # a testnet server set up as mainnet: real TAO
+        cli.settle_fee(fee(network="finney"), None, yes=True)
+    assert cli.paid == []
+    assert cli.settle_fee(fee(network="test"), None, yes=True) == "900001-4" and cli.paid_on == "test"
+
+
+def test_without_a_network_only_the_mainnet_server_is_paid_and_only_on_mainnet(cli):
+    cli.config.network = None
+    for named in ("test", "finney"):                      # some other server: say which network you mean
+        with pytest.raises(SystemExit):
+            cli.settle_fee(fee(network=named), None, yes=True)
+    cli.config.api_url = "https://api.chipforge.io"
+    with pytest.raises(SystemExit):
+        cli.settle_fee(fee(network="test"), None, yes=True)
+    assert cli.paid == []
+    assert cli.settle_fee(fee(network="finney"), None, yes=True) == "900001-4" and cli.paid_on == "finney"
+    cli.config.network = "moon"
+    with pytest.raises(SystemExit):
+        cli.settle_fee(fee(network="moon", credits_available=0, amount_tao="0.06", amount_rao=60_000_000), None, yes=True)
+    assert cli.paid == ["0.05"]
+
+
+def test_another_fee_wallet_than_last_time_is_not_paid_unless_named(cli):
+    assert cli.settle_fee(fee(), None, yes=True) == "900001-4"
+    store().mark("900001-4", "test", "used")
+    with pytest.raises(SystemExit):                       # the server suddenly names another wallet
+        cli.settle_fee(fee(address=OTHER_WALLET), None, yes=True)
+    assert cli.paid == ["0.05"]
+    cli.config.fee_address = OTHER_WALLET                 # announced by the subnet team: --fee_address
+    assert cli.settle_fee(fee(address=OTHER_WALLET), None, yes=True) == "900002-4"
+    cli.config.fee_address = FEE_WALLET                   # and a wallet you named is the only one paid
+    store().mark("900002-4", "test", "used")
+    with pytest.raises(SystemExit):
+        cli.settle_fee(fee(address=OTHER_WALLET), None, yes=True)
+    with pytest.raises(SystemExit):
+        cli.settle_fee(fee(address=None), None, yes=True)
+    assert len(cli.paid) == 2
