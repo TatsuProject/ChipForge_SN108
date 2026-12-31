@@ -147,7 +147,7 @@ class ChipForgeValidator:
         target = WeightTarget.ladder(held, reason if held else f"no record being paid ({reason})")
         plan = self.weight_plans.current(epoch)
         if plan is not None:
-            target = WeightTarget.planned(plan, self.weight_plans.burn_hotkey_2, "varying weights, " + reason)
+            target = WeightTarget.planned(plan, "varying weights, " + reason)
         elif self.weight_plans.active and epoch is not None and self._no_plan_logged != epoch:
             self._no_plan_logged = epoch
             logger.warning(f"No weight plan for tempo {epoch} (plans for {min(self.weight_plans.plans)}-"

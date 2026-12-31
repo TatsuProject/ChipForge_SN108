@@ -1,5 +1,5 @@
 """Varying weights on the validator: the server's plan per tempo (weight_plans.py), applied only for the
-tempo number the chain reports; the burn split only to a neuron of the burn UID's coldkey; no plan = the
+tempo number the chain reports; the burn only to the burn UID or a neuron of its coldkey; no plan = the
 plain record ladder, exactly as before."""
 import asyncio
 from datetime import datetime, timedelta, timezone
@@ -12,9 +12,9 @@ from bittensor.core.types import ExtrinsicResponse
 from validator_utils import weight_plans as wp
 from validator_utils.weight_manager import WeightManager, WeightTarget
 
-#            0: burn     1: validator   2: miner A  3: miner B  4: owner's 2nd  5: banned     6: somebody
-HOTKEYS = ["hk_owner", "hk_validator", "hk_a", "hk_b", "hk_owner_2", "hk_banned", "hk_other"]
-COLDKEYS = ["ck_owner", "ck_val", "ck_a", "ck_b", "ck_owner", "ck_bad", "ck_other"]
+#            0: burn     1: validator   2: miner A  3: miner B  4: owner's 2nd  5: banned     6: somebody  7, 8: owner's
+HOTKEYS = ["hk_owner", "hk_validator", "hk_a", "hk_b", "hk_owner_2", "hk_banned", "hk_other", "hk_owner_3", "hk_owner_4"]
+COLDKEYS = ["ck_owner", "ck_val", "ck_a", "ck_b", "ck_owner", "ck_bad", "ck_other", "ck_owner", "ck_owner"]
 
 
 def manager(percentage=100.0):
@@ -29,13 +29,16 @@ def manager(percentage=100.0):
                          miner_emission_percentage=percentage), subtensor
 
 
-def plan(epoch, entries, split=0.0):
-    return {"epoch": epoch, "burn_split": split,
+def plan(epoch, entries, split=0.0, burn_2="hk_owner_2", burn=None):
+    """`split` of the burned part to `burn_2`, or `burn` = [(hotkey, share), ...]; the rest to the burn UID."""
+    if burn is None:
+        burn = [(burn_2, split)] if burn_2 else []
+    return {"epoch": epoch, "burn_shares": [{"hotkey": hk, "share": s} for hk, s in burn],
             "entries": [{"hotkey": hk, "share": s, "submission_id": hk, "kind": "place"} for hk, s in entries]}
 
 
-def target(entries, split=0.0, burn_2="hk_owner_2", epoch=7):
-    return WeightTarget.planned(plan(epoch, entries, split), burn_2, "t")
+def target(entries, split=0.0, burn_2="hk_owner_2", epoch=7, burn=None):
+    return WeightTarget.planned(wp._valid_plan(plan(epoch, entries, split, burn_2, burn)), "t")
 
 
 def built(wm, *args, **kwargs):
@@ -81,6 +84,27 @@ def test_the_burn_only_goes_to_a_neuron_of_the_burn_uids_coldkey(burn_2, why):
         assert why in description
 
 
+def test_the_whole_burn_goes_to_the_one_burn_neuron_the_plan_names():
+    wm, _ = manager(percentage=40.0)
+    entries = [("hk_a", 0.5), ("hk_b", 0.5)]
+    for hotkey, uid in (("hk_owner_2", 4), ("hk_owner_3", 7), ("hk_owner_4", 8)):
+        got, description = built(wm, target(entries, burn=[(hotkey, 1.0)]))
+        assert got == {uid: pytest.approx(0.6), 2: 0.2, 3: 0.2}                # nothing on the burn UID
+        assert f"burn 60.00% (UID {uid} 60.00%)" in description
+    assert built(wm, target(entries, burn=[]))[0] == {0: pytest.approx(0.6), 2: 0.2, 3: 0.2}   # the burn UID's turn
+    # a plan may also split it; what the shares leave goes to the burn UID
+    got, _ = built(wm, target([], burn=[("hk_owner_2", 0.5), ("hk_owner_3", 0.25), ("hk_owner_4", 0.125)]))
+    assert got == {0: pytest.approx(0.125), 4: 0.5, 7: 0.25, 8: 0.125}
+
+
+def test_a_plan_that_names_somebody_else_for_the_burn_burns_that_part_on_the_burn_uid():
+    wm, _ = manager()
+    got, description = built(wm, target([("hk_a", 0.6)], burn=[("hk_other", 0.5), ("hk_owner_3", 0.5)]))
+    assert got == {0: pytest.approx(0.2), 7: pytest.approx(0.2), 2: 0.6}
+    assert "not the burn UID's coldkey" in description
+    assert built(wm, target([], burn=[("hk_a", 1.0)]))[0] == {0: 1.0}          # a miner never gets the burn
+
+
 def test_the_miners_percentage_scales_a_plan_and_the_rest_is_burned_too():
     wm, _ = manager(percentage=40.0)
     got, _ = built(wm, target([("hk_a", 0.5), ("hk_b", 0.5)], split=0.25))
@@ -119,7 +143,7 @@ def test_a_new_tempo_with_other_weights_is_set_on_chain():
 # --- the plans a validator holds ---------------------------------------------------------------------------
 
 def payload(first=10, count=4, burn_2="hk_owner_2"):
-    return {"epoch": first, "tempo": 360, "burn_hotkey_2": burn_2,
+    return {"epoch": first, "tempo": 360, "burn_hotkeys": [burn_2],
             "plans": [plan(first + k, [("hk_a", 0.5 + k / 100), ("hk_b", 0.5 - k / 100)], 0.3) for k in range(count)]}
 
 
@@ -131,7 +155,8 @@ def store(tmp_path, monkeypatch):
 
 def test_only_the_plan_of_the_chains_tempo_is_used(store):
     assert not store.active and store.current(10) is None
-    assert store.update(payload()) and store.active and store.burn_hotkey_2 == "hk_owner_2"
+    assert store.update(payload()) and store.active
+    assert store.current(11)["burn_shares"] == [{"hotkey": "hk_owner_2", "share": 0.3}]
     assert store.current(11)["entries"][0]["share"] == 0.51
     assert store.current(14) is None and store.current(9) is None and store.current(None) is None
     assert not store.update(payload())                               # the same again: nothing changed
@@ -140,7 +165,7 @@ def test_only_the_plan_of_the_chains_tempo_is_used(store):
 def test_plans_survive_a_restart_and_a_redrawn_plan_replaces_the_old_one(store):
     store.update(payload())
     again = wp.WeightPlans()
-    assert again.current(12) == store.current(12) and again.burn_hotkey_2 == "hk_owner_2"
+    assert again.current(12) == store.current(12) and again.current(12)["burn_shares"][0]["hotkey"] == "hk_owner_2"
     redrawn = payload(first=11, count=4)
     redrawn["plans"][0]["entries"] = [{"hotkey": "hk_a", "share": 0.9}]          # hk_b's record was voided
     assert again.update(redrawn)
@@ -155,9 +180,14 @@ def test_plans_survive_a_restart_and_a_redrawn_plan_replaces_the_old_one(store):
     {"plans": [{"epoch": 1, "entries": [{"hotkey": "a", "share": -0.1}]}]},
     {"plans": [{"epoch": 1, "entries": [{"hotkey": "", "share": 0.1}]}]},
     {"plans": [{"epoch": 1, "entries": [{"hotkey": "a", "share": float("nan")}]}]},
-    {"plans": [{"epoch": 1, "burn_split": 1.5, "entries": []}]},
+    {"plans": [{"epoch": 1, "burn_shares": [{"hotkey": "a", "share": 1.5}], "entries": []}]},
+    {"plans": [{"epoch": 1, "burn_shares": [{"hotkey": "a", "share": 0.6}, {"hotkey": "b", "share": 0.6}], "entries": []}]},
+    {"plans": [{"epoch": 1, "burn_shares": [{"hotkey": "a", "share": 0.5}, {"hotkey": "a", "share": 0.5}], "entries": []}]},
+    {"plans": [{"epoch": 1, "burn_shares": [{"hotkey": 5, "share": 0.5}], "entries": []}]},
+    {"plans": [{"epoch": 1, "burn_shares": [{"share": 0.5}], "entries": []}]},
+    {"plans": [{"epoch": 1, "burn_shares": [{"hotkey": f"h{i}", "share": 0.1} for i in range(9)], "entries": []}]},
     {"plans": [{"entries": []}]},
-    {"plans": "x"}, None, {"plans": [{"epoch": 1, "entries": []}], "burn_hotkey_2": 5},
+    {"plans": "x"}, None,
 ])
 def test_a_malformed_payload_is_ignored_and_the_previous_plans_stay(store, bad):
     store.update(payload())
@@ -265,10 +295,10 @@ def test_a_burn_uid_named_as_a_paid_entry_is_burned_and_never_twice_in_the_weigh
     wm, _ = manager()
     uids, weights_, description = wm.build(target([("hk_owner_2", 0.3), ("hk_a", 0.5)], split=0.5))
     assert len(uids) == len(set(uids)) and sum(weights_) == pytest.approx(1.0)
-    assert dict(zip(uids, weights_)) == {0: 0.25, 4: 0.25, 2: 0.5} and "second burn UID" in description
+    assert dict(zip(uids, weights_)) == {0: 0.25, 4: 0.25, 2: 0.5} and "is a burn neuron" in description
     uids, weights_, _ = wm.build(target([("hk_owner", 0.4), ("hk_owner_2", 0.6)], split=1.0))
     assert dict(zip(uids, weights_)) == {4: 1.0}
-    # without a second burn hotkey the owner's other neuron is a neuron like any other
+    # in a plan that names no other burn neuron the owner's other neuron is a neuron like any other
     assert built(wm, target([("hk_owner_2", 0.3), ("hk_a", 0.7)], burn_2=None))[0] == {4: 0.3, 2: 0.7}
 
 
@@ -291,3 +321,12 @@ def test_the_plans_stay_while_the_server_cannot_make_new_ones(tmp_path, monkeypa
     v._epoch_read_at = 0.0
     v.subtensor.query_subtensor.return_value = SimpleNamespace(value=12)
     assert weights(v) == {3: 0.625, 2: 0.375} and not v.weight_plans.active
+
+
+def test_a_plan_of_a_server_without_burn_shares_burns_on_the_burn_uid(store):
+    """The server of before neuron 1.0.14 sent burn_split and burn_hotkey_2: both are ignored."""
+    old = {"epoch": 10, "tempo": 360, "burn_hotkey_2": "hk_owner_2",
+           "plans": [{"epoch": 10, "burn_split": 0.4, "entries": [{"hotkey": "hk_a", "share": 0.5}]}]}
+    assert store.update(old) and store.current(10)["burn_shares"] == []
+    wm, _ = manager()
+    assert built(wm, WeightTarget.planned(store.current(10), "t"))[0] == {0: 0.5, 2: 0.5}
